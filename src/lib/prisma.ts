@@ -12,7 +12,8 @@ if (!connectionString) {
   throw new Error("DATABASE_URL is not set in the environment");
 }
 
-const pool = new Pool({
+// Exported so the session store (connect-pg-simple) shares this one pool
+export const pool = new Pool({
   connectionString,
   // node-postgres ignores `channel_binding=require` in the URL; this enables
   // SCRAM-SHA-256-PLUS when the server offers it (Neon does, over TLS)

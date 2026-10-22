@@ -1,4 +1,4 @@
-import "./src/lib/load-env";
+import "./src/lib/load-env.js";
 import { defineConfig } from "prisma/config";
 
 // Prisma 7 moved the database connection URL out of schema.prisma into this

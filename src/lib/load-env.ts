@@ -6,6 +6,7 @@ import dotenv from "dotenv";
 // the same values. The API is a self-contained repo: it never reads files
 // outside its own folder.
 dotenv.config({
-  path: path.resolve(__dirname, "../../.env"),
+  // ESM has no __dirname; import.meta.dirname is its replacement (Node ≥ 20.11)
+  path: path.resolve(import.meta.dirname, "../../.env"),
   quiet: true,
 });

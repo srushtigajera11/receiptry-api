@@ -111,6 +111,22 @@ model AuditEvent {
   @@map("audit_events")
 }
 
+// =============================================================================
+// UserSession — server-side login sessions (owned by connect-pg-simple)
+// =============================================================================
+// The column layout is exactly what connect-pg-simple expects; the app never
+// queries this through Prisma. It lives here only so migrations create it and
+// `prisma migrate dev` doesn't see an unknown table (drift) and offer a reset.
+
+model UserSession {
+  sid    String   @id @db.VarChar
+  sess   Json     @db.Json
+  expire DateTime @db.Timestamp(6)
+
+  @@index([expire], map: "IDX_user_sessions_expire")
+  @@map("user_sessions")
+}
+
 enum MemberRole {
   owner
   reviewer
