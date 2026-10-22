@@ -10,7 +10,7 @@
 //   - Audit events for each document
 // =============================================================================
 
-import "dotenv/config";
+import "../src/lib/load-env";
 import { DocumentStatus, ReviewStatus, MemberRole, AuditEventType } from "@prisma/client";
 import * as bcrypt from "bcrypt";
 // Reuse the app's client: Prisma 7 requires the PrismaPg driver adapter

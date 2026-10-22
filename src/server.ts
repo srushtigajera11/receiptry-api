@@ -5,7 +5,7 @@
 // connects to the database, and registers route handlers.
 // =============================================================================
 
-import "dotenv/config";
+import "./lib/load-env";
 import express from "express";
 import cors from "cors";
 import prisma from "./lib/prisma";

@@ -1,11 +1,3 @@
-// =============================================================================
-// Receiptry — Prisma Schema
-// =============================================================================
-// This file declares every table (model) in our database.
-// When you change this file, you run `npx prisma migrate dev` to generate
-// a SQL migration and apply it to your local database.
-// =============================================================================
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -14,75 +6,40 @@ datasource db {
   provider = "postgresql"
 }
 
-// =============================================================================
-// Organization — the tenant boundary
-// =============================================================================
-// Every piece of data belongs to an organization. All queries are scoped to it.
-// In the MVP there is just one org (seeded), but the schema is ready for more.
-
 model Organization {
-  id        String   @id @default(uuid()) @db.Uuid
-  name      String   @db.VarChar(255)
-  createdAt DateTime @default(now()) @map("created_at")
-
-  members   OrganizationMember[]
+  id        String               @id @default(uuid()) @db.Uuid
+  name      String               @db.VarChar(255)
+  createdAt DateTime             @default(now()) @map("created_at")
+  audits    AuditEvent[]
   documents Document[]
   expenses  ExpenseRecord[]
-  audits    AuditEvent[]
+  members   OrganizationMember[]
 
   @@map("organizations")
 }
 
-// =============================================================================
-// User — anyone who can log in
-// =============================================================================
-
 model User {
-  id           String   @id @default(uuid()) @db.Uuid
-  email        String   @unique @db.VarChar(320)
-  passwordHash String   @map("password_hash") @db.VarChar(255)
-  createdAt    DateTime @default(now()) @map("created_at")
-
-  memberships      OrganizationMember[]
-  uploadedDocuments Document[]
-  approvedExpenses  ExpenseRecord[]     @relation("ApprovedBy")
+  id                String               @id @default(uuid()) @db.Uuid
+  email             String               @unique @db.VarChar(320)
+  passwordHash      String               @map("password_hash") @db.VarChar(255)
+  createdAt         DateTime             @default(now()) @map("created_at")
   auditEvents       AuditEvent[]
+  uploadedDocuments Document[]
+  approvedExpenses  ExpenseRecord[]      @relation("ApprovedBy")
+  memberships       OrganizationMember[]
 
   @@map("users")
-}
-
-// =============================================================================
-// OrganizationMember — links users to organizations with a role
-// =============================================================================
-
-enum MemberRole {
-  owner
-  reviewer
 }
 
 model OrganizationMember {
   organizationId String       @map("organization_id") @db.Uuid
   userId         String       @map("user_id") @db.Uuid
   role           MemberRole   @default(reviewer)
-
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@id([organizationId, userId])
   @@map("organization_members")
-}
-
-// =============================================================================
-// Document — an uploaded invoice/receipt file
-// =============================================================================
-
-enum DocumentStatus {
-  uploaded
-  processing
-  needs_review
-  approved
-  failed
-  archived
 }
 
 model Document {
@@ -99,73 +56,42 @@ model Document {
   attemptCount     Int            @default(0) @map("attempt_count")
   createdAt        DateTime       @default(now()) @map("created_at")
   updatedAt        DateTime       @updatedAt @map("updated_at")
+  audits           AuditEvent[]
+  organization     Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  uploadedBy       User           @relation(fields: [uploadedByUserId], references: [id])
+  expense          ExpenseRecord?
 
-  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  uploadedBy   User           @relation(fields: [uploadedByUserId], references: [id])
-  expense      ExpenseRecord?
-  audits       AuditEvent[]
-
-  // Duplicate detection helper: same file hash within the same org
   @@index([organizationId, sha256], map: "idx_documents_org_hash")
-  // Listing queries: filter by org + status
   @@index([organizationId, status], map: "idx_documents_org_status")
   @@map("documents")
 }
 
-// =============================================================================
-// ExpenseRecord — the extracted & reviewed data from a document
-// =============================================================================
-
-enum ReviewStatus {
-  needs_review
-  approved
-  archived
-}
-
 model ExpenseRecord {
-  id                  String       @id @default(uuid()) @db.Uuid
-  organizationId      String       @map("organization_id") @db.Uuid
-  documentId          String       @unique @map("document_id") @db.Uuid
-  supplierName        String?      @map("supplier_name") @db.VarChar(255)
-  supplierTaxId       String?      @map("supplier_tax_id") @db.VarChar(50)
-  documentNumber      String?      @map("document_number") @db.VarChar(100)
-  issueDate           DateTime?    @map("issue_date") @db.Date
-  currencyCode        String?      @map("currency_code") @db.VarChar(3)
-  subtotalMinor       Int?         @map("subtotal_minor")
-  taxMinor            Int?         @map("tax_minor")
-  totalMinor          Int?         @map("total_minor")
-  extractionPayload   Json?        @map("extraction_payload")
-  confidenceByField   Json?        @map("confidence_by_field")
-  reviewStatus        ReviewStatus @default(needs_review) @map("review_status")
-  approvedByUserId    String?      @map("approved_by_user_id") @db.Uuid
-  approvedAt          DateTime?    @map("approved_at")
-  createdAt           DateTime     @default(now()) @map("created_at")
-  updatedAt           DateTime     @updatedAt @map("updated_at")
+  id                String       @id @default(uuid()) @db.Uuid
+  organizationId    String       @map("organization_id") @db.Uuid
+  documentId        String       @unique @map("document_id") @db.Uuid
+  supplierName      String?      @map("supplier_name") @db.VarChar(255)
+  supplierTaxId     String?      @map("supplier_tax_id") @db.VarChar(50)
+  documentNumber    String?      @map("document_number") @db.VarChar(100)
+  issueDate         DateTime?    @map("issue_date") @db.Date
+  currencyCode      String?      @map("currency_code") @db.VarChar(3)
+  subtotalMinor     Int?         @map("subtotal_minor")
+  taxMinor          Int?         @map("tax_minor")
+  totalMinor        Int?         @map("total_minor")
+  extractionPayload Json?        @map("extraction_payload")
+  confidenceByField Json?        @map("confidence_by_field")
+  reviewStatus      ReviewStatus @default(needs_review) @map("review_status")
+  approvedByUserId  String?      @map("approved_by_user_id") @db.Uuid
+  approvedAt        DateTime?    @map("approved_at")
+  createdAt         DateTime     @default(now()) @map("created_at")
+  updatedAt         DateTime     @updatedAt @map("updated_at")
+  approvedBy        User?        @relation("ApprovedBy", fields: [approvedByUserId], references: [id])
+  document          Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  document     Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  approvedBy   User?        @relation("ApprovedBy", fields: [approvedByUserId], references: [id])
-
-  // Duplicate warning: same supplier + doc number + date within an org
   @@index([organizationId, supplierName, documentNumber, issueDate], map: "idx_expenses_duplicate_check")
-  // Listing/export: filter by org + review status
   @@index([organizationId, reviewStatus], map: "idx_expenses_org_status")
   @@map("expense_records")
-}
-
-// =============================================================================
-// AuditEvent — immutable log of everything that happens to a document
-// =============================================================================
-
-enum AuditEventType {
-  uploaded
-  extraction_completed
-  extraction_failed
-  field_edited
-  approved
-  archived
-  retry_requested
-  exported
 }
 
 model AuditEvent {
@@ -177,12 +103,41 @@ model AuditEvent {
   before         Json?
   after          Json?
   createdAt      DateTime       @default(now()) @map("created_at")
+  actor          User?          @relation(fields: [actorUserId], references: [id])
+  document       Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  document     Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  actor        User?        @relation(fields: [actorUserId], references: [id])
-
-  // Timeline query: all events for a document in order
   @@index([documentId, createdAt], map: "idx_audits_doc_timeline")
   @@map("audit_events")
+}
+
+enum MemberRole {
+  owner
+  reviewer
+}
+
+enum DocumentStatus {
+  uploaded
+  processing
+  needs_review
+  approved
+  failed
+  archived
+}
+
+enum ReviewStatus {
+  needs_review
+  approved
+  archived
+}
+
+enum AuditEventType {
+  uploaded
+  extraction_completed
+  extraction_failed
+  field_edited
+  approved
+  archived
+  retry_requested
+  exported
 }
