@@ -73,6 +73,7 @@ async function main() {
     {
       id: "d0000001-0001-4000-8000-000000000001",
       originalFilename: "office-supplies-invoice.pdf",
+      uploadedAt: new Date("2026-10-16T05:42:00Z"),
       contentType: "application/pdf",
       status: DocumentStatus.needs_review,
       expense: {
@@ -89,6 +90,7 @@ async function main() {
     {
       id: "d0000001-0002-4000-8000-000000000002",
       originalFilename: "internet-bill-oct.png",
+      uploadedAt: new Date("2026-10-03T09:15:00Z"),
       contentType: "image/png",
       status: DocumentStatus.approved,
       expense: {
@@ -107,6 +109,7 @@ async function main() {
     {
       id: "d0000001-0003-4000-8000-000000000003",
       originalFilename: "client-lunch-receipt.jpg",
+      uploadedAt: new Date("2026-10-19T13:05:00Z"),
       contentType: "image/jpeg",
       status: DocumentStatus.needs_review,
       expense: {
@@ -123,6 +126,7 @@ async function main() {
     {
       id: "d0000001-0004-4000-8000-000000000004",
       originalFilename: "printer-toner.pdf",
+      uploadedAt: new Date("2026-10-20T07:30:00Z"),
       contentType: "application/pdf",
       status: DocumentStatus.failed,
       expense: null,
@@ -130,6 +134,7 @@ async function main() {
     {
       id: "d0000001-0005-4000-8000-000000000005",
       originalFilename: "courier-charges-sept.pdf",
+      uploadedAt: new Date("2026-09-30T11:20:00Z"),
       contentType: "application/pdf",
       status: DocumentStatus.approved,
       expense: {
@@ -143,6 +148,39 @@ async function main() {
         reviewStatus: ReviewStatus.approved,
         approvedByUserId: user.id,
         approvedAt: new Date("2026-10-02"),
+      },
+    },
+    {
+      id: "d0000001-0006-4000-8000-000000000006",
+      originalFilename: "stationery-order-oct.pdf",
+      uploadedAt: new Date("2026-10-22T06:10:00Z"),
+      contentType: "application/pdf",
+      status: DocumentStatus.uploaded,
+      expense: null,
+    },
+    {
+      id: "d0000001-0007-4000-8000-000000000007",
+      originalFilename: "cloud-hosting-invoice-oct.pdf",
+      uploadedAt: new Date("2026-10-22T08:45:00Z"),
+      contentType: "application/pdf",
+      status: DocumentStatus.processing,
+      expense: null,
+    },
+    {
+      id: "d0000001-0008-4000-8000-000000000008",
+      originalFilename: "team-offsite-hotel.pdf",
+      uploadedAt: new Date("2026-09-12T10:00:00Z"),
+      contentType: "application/pdf",
+      status: DocumentStatus.archived,
+      expense: {
+        supplierName: "Lakeview Residency",
+        documentNumber: "LR-88213",
+        issueDate: new Date("2026-09-10"),
+        currencyCode: "INR",
+        subtotalMinor: 1200000,   // ₹12,000.00
+        taxMinor: 144000,         // ₹1,440.00 (12% GST)
+        totalMinor: 1344000,      // ₹13,440.00
+        reviewStatus: ReviewStatus.archived,
       },
     },
   ];
@@ -159,8 +197,10 @@ async function main() {
 
     const createdDoc = await prisma.document.upsert({
       where: { id: doc.id },
-      update: {},
+      // Keep demo upload dates fixed (rows from older seed runs all shared one timestamp)
+      update: { createdAt: doc.uploadedAt },
       create: {
+        createdAt: doc.uploadedAt,
         id: doc.id,
         organizationId: org.id,
         uploadedByUserId: user.id,
@@ -171,7 +211,8 @@ async function main() {
         sha256: fakeSha,
         status: doc.status,
         failureCode: doc.status === DocumentStatus.failed ? "EXTRACTION_TIMEOUT" : null,
-        attemptCount: doc.status === DocumentStatus.failed ? 1 : 0,
+        attemptCount:
+          doc.status === DocumentStatus.uploaded ? 0 : 1,
       },
     });
 
@@ -206,7 +247,7 @@ async function main() {
         },
       });
 
-      // Audit: approved (if applicable)
+      // Audit: approved / archived (if applicable)
       if (doc.expense.reviewStatus === ReviewStatus.approved) {
         await prisma.auditEvent.create({
           data: {
@@ -216,8 +257,17 @@ async function main() {
             eventType: AuditEventType.approved,
           },
         });
+      } else if (doc.expense.reviewStatus === ReviewStatus.archived) {
+        await prisma.auditEvent.create({
+          data: {
+            organizationId: org.id,
+            documentId: createdDoc.id,
+            actorUserId: user.id,
+            eventType: AuditEventType.archived,
+          },
+        });
       }
-    } else {
+    } else if (doc.status === DocumentStatus.failed) {
       // Audit: extraction failed
       await prisma.auditEvent.create({
         data: {
