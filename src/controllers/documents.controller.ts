@@ -1,8 +1,12 @@
 import type {Request,Response,NextFunction} from "express";
-import { DocumentStatus, type Prisma } from "@prisma/client";
+import { createHash, randomUUID } from "node:crypto";
+import { AuditEventType, DocumentStatus, type Prisma } from "@prisma/client";
 import  prisma  from "../lib/prisma.js";
+import { storage } from "../storage/index.js";
+import { detectFileType, sanitizeFilename } from "../lib/file-type.js";
 
 const DOCUMENT_STATUSES = Object.values(DocumentStatus);
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Parses a positive whole number from a query value, falling back if invalid.
 function parsePositiveInt(value: unknown, fallback: number) {
@@ -84,6 +88,131 @@ export async function listDocuments(req:Request,res:Response,next:NextFunction){
             statusCounts,
         });
     }catch(error){
+        next(error);
+    }
+}
+
+// POST /api/documents  (multipart, field "file")
+// Runs after requireAuth and uploadSingleFile.
+export async function uploadDocument(req:Request,res:Response,next:NextFunction){
+    const file = req.file;
+    if (!file || file.size === 0) {
+        return res.status(400).json({
+            error: { code: "FILE_REQUIRED", message: "Choose a PDF, JPG or PNG file to upload." },
+        });
+    }
+
+    // Check the real bytes — never trust the client's filename or MIME type alone
+    const fileType = detectFileType(file.buffer);
+    if (!fileType) {
+        return res.status(415).json({
+            error: { code: "UNSUPPORTED_FILE_TYPE", message: "Only PDF, JPG and PNG files are supported." },
+        });
+    }
+
+    const organizationId = req.organizationId!;
+    const documentId = randomUUID();
+    // Opaque key: nothing from the user's filename ends up in the storage path
+    const storageKey = `${organizationId}/${documentId}${fileType.extension}`;
+    const sha256 = createHash("sha256").update(file.buffer).digest("hex");
+    const originalFilename = sanitizeFilename(file.originalname, fileType.extension);
+
+    let saved = false;
+    try {
+        // Same file uploaded before in this org? Still accepted — it's only a warning.
+        const duplicate = await prisma.document.findFirst({
+            where: { organizationId, sha256 },
+            orderBy: { createdAt: "asc" },
+            select: { id: true, originalFilename: true },
+        });
+
+        await storage.save(storageKey, file.buffer);
+        saved = true;
+
+        const [document] = await prisma.$transaction([
+            prisma.document.create({
+                data: {
+                    id: documentId,
+                    organizationId,
+                    uploadedByUserId: req.user!.id,
+                    storageKey,
+                    originalFilename,
+                    contentType: fileType.contentType,
+                    sizeBytes: file.size,
+                    sha256,
+                    status: DocumentStatus.uploaded,
+                },
+                select: {
+                    id: true,
+                    originalFilename: true,
+                    contentType: true,
+                    sizeBytes: true,
+                    status: true,
+                    createdAt: true,
+                },
+            }),
+            prisma.auditEvent.create({
+                data: {
+                    organizationId,
+                    documentId,
+                    actorUserId: req.user!.id,
+                    eventType: AuditEventType.uploaded,
+                    after: {
+                        originalFilename,
+                        contentType: fileType.contentType,
+                        sizeBytes: file.size,
+                        duplicateOfDocumentId: duplicate?.id ?? null,
+                    },
+                },
+            }),
+        ]);
+
+        return res.status(201).json({ document, duplicateOf: duplicate });
+    } catch (error) {
+        // Don't leave an orphaned file behind if the database write failed
+        if (saved) await storage.delete(storageKey).catch(() => {});
+        return next(error);
+    }
+}
+
+// GET /api/documents/:id/file  (?download=1 to save instead of view)
+// Streams the original file, but only to members of the document's org.
+export async function getDocumentFile(req:Request,res:Response,next:NextFunction){
+    try {
+        const id = String(req.params.id);
+        const notFound = () => res.status(404).json({
+            error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." },
+        });
+
+        if (!UUID_PATTERN.test(id)) return notFound();
+
+        // Scoped by org: another org's document id behaves exactly like a missing one
+        const document = await prisma.document.findFirst({
+            where: { id, organizationId: req.organizationId! },
+            select: { storageKey: true, contentType: true, originalFilename: true },
+        });
+        if (!document) return notFound();
+
+        const object = await storage.read(document.storageKey);
+        if (!object) {
+            return res.status(404).json({
+                error: { code: "FILE_NOT_FOUND", message: "The original file for this document is not available." },
+            });
+        }
+
+        const disposition = req.query.download === "1" ? "attachment" : "inline";
+        const asciiName = document.originalFilename.replace(/[^\x20-\x7e]/g, "_");
+        res.set({
+            "Content-Type": document.contentType,
+            "Content-Length": String(object.size),
+            "Content-Disposition": `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(document.originalFilename)}`,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        });
+
+        object.stream.on("error", next);
+        object.stream.pipe(res);
+    } catch (error) {
         next(error);
     }
 }
