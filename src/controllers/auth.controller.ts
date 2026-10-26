@@ -1,6 +1,6 @@
 import type {Request,Response ,NextFunction} from 'express';
 import bcrypt from 'bcrypt';
-import prisma from '../lib/prisma.js';
+import prisma from '../lib/prisma.ts';
 
 export async function login(req: Request, res: Response, next: NextFunction) {
     try{

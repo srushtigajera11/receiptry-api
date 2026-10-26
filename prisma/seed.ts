@@ -10,11 +10,11 @@
 //   - Audit events for each document
 // =============================================================================
 
-import "../src/lib/load-env.js";
+import "../src/lib/load-env.ts";
 import { DocumentStatus, ReviewStatus, MemberRole, AuditEventType } from "@prisma/client";
 import * as bcrypt from "bcrypt";
 // Reuse the app's client: Prisma 7 requires the PrismaPg driver adapter
-import prisma from "../src/lib/prisma.js";
+import prisma from "../src/lib/prisma.ts";
 
 async function main() {
   console.log("🌱 Seeding database...\n");

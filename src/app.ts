@@ -1,12 +1,12 @@
-import "./lib/load-env.js";
+import "./lib/load-env.ts";
 import express from "express";
 import cors from "cors";
 import session from "express-session";
 import connectPgSimple from "connect-pg-simple";
 
-import prisma, { pool } from "./lib/prisma.js";
-import authRoutes from "./routes/auth.routes.js";
-import documentsRouter from "./routes/documents.routes.js";
+import prisma, { pool } from "./lib/prisma.ts";
+import authRoutes from "./routes/auth.routes.ts";
+import documentsRouter from "./routes/documents.routes.ts";
 
 const app = express();
 

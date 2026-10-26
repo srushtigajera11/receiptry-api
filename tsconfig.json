@@ -1,44 +1,44 @@
 {
-  // Visit https://aka.ms/tsconfig to read more about this file
+  // Receiptry API — TypeScript settings.
+  // Import rules for this repo (enforced by `npm run typecheck`):
+  //   1. Relative imports name the real file, with its .ts extension:
+  //        import prisma from "./lib/prisma.ts";
+  //      tsx runs .ts files directly, and if we ever compile to JS, tsc
+  //      rewrites "./x.ts" to "./x.js" (rewriteRelativeImportExtensions).
+  //   2. Packages are imported by name, without extensions: import express from "express";
+  //   3. Type-only imports use `import type` (verbatimModuleSyntax).
+  //   4. CommonJS packages compiled from TypeScript (e.g. ioredis) expose their
+  //      class as a *named* export — use `import { Redis } from "ioredis"`, not a
+  //      default import. tsc reports "not constructable/callable" if you get it wrong.
   "compilerOptions": {
-    // File Layout
-    // "rootDir": "./src",
-    // "outDir": "./dist",
-
-    // Environment Settings
-    // See also https://aka.ms/tsconfig/module
+    // Node.js ES modules ("type": "module" in package.json)
     "module": "nodenext",
     "target": "esnext",
     "types": ["node"],
-    // For nodejs:
-    // "lib": ["esnext"],
-    // "types": ["node"],
-    // and npm install -D @types/node
 
-    // Other Outputs
+    // Rule 1: allow and rewrite .ts extensions in relative imports
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+
+    // Only TypeScript syntax that can be erased (no enums, namespaces,
+    // parameter properties), so files also run under Node's built-in type stripping
+    "erasableSyntaxOnly": true,
+
+    // Output, only used if we add a build step later (typecheck uses --noEmit)
+    "outDir": "./dist",
     "sourceMap": true,
-    "declaration": true,
-    "declarationMap": true,
 
-    // Stricter Typechecking Options
+    // Stricter type checking
+    "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
 
-    // Style Options
-    // "noImplicitReturns": true,
-    // "noImplicitOverride": true,
-    // "noUnusedLocals": true,
-    // "noUnusedParameters": true,
-    // "noFallthroughCasesInSwitch": true,
-    // "noPropertyAccessFromIndexSignature": true,
-
-    // Recommended Options
-    "strict": true,
-    "jsx": "react-jsx",
+    // Module correctness
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "noUncheckedSideEffectImports": true,
     "moduleDetection": "force",
-    "skipLibCheck": true,
-  }
+    "skipLibCheck": true
+  },
+  "include": ["src", "prisma", "prisma.config.ts"]
 }

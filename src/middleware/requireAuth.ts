@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
-import prisma from "../lib/prisma.js";
+import prisma from "../lib/prisma.ts";
 
 // Guards a route: the request must carry a valid session whose user is still a
 // member of the session's organization. On success it attaches `req.user` and

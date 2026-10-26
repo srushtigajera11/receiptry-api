@@ -1,7 +1,7 @@
 import  {Router} from 'express';
-import {requireAuth} from '../middleware/requireAuth.js';
-import {uploadSingleFile} from '../middleware/upload.js';
-import {getDocumentFile, listDocuments, uploadDocument} from "../controllers/documents.controller.js";
+import {requireAuth} from '../middleware/requireAuth.ts';
+import {uploadSingleFile} from '../middleware/upload.ts';
+import {getDocumentFile, listDocuments, uploadDocument} from "../controllers/documents.controller.ts";
 
 const router = Router();
 

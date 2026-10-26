@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import type { StorageAdapter } from "./storage.js";
+import type { StorageAdapter } from "./storage.ts";
 
 // Stores files on the local disk under `rootDir` (default: receiptry-api/uploads).
 // Fine for development; production should use an object-storage adapter.

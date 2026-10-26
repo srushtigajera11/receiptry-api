@@ -1,8 +1,8 @@
 import path from "node:path";
-import { LocalStorageAdapter } from "./local-storage.js";
-import type { StorageAdapter } from "./storage.js";
+import { LocalStorageAdapter } from "./local-storage.ts";
+import type { StorageAdapter } from "./storage.ts";
 
-export type { StorageAdapter } from "./storage.js";
+export type { StorageAdapter } from "./storage.ts";
 
 // The single storage instance the app uses. UPLOAD_DIR is optional; relative
 // values are resolved from the receiptry-api folder.

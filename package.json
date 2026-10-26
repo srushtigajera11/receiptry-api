@@ -6,6 +6,7 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "tsx watch src/server.ts",
+    "typecheck": "tsc --noEmit",
     "db:migrate": "npx prisma migrate dev",
     "db:seed": "npx prisma db seed",
     "db:studio": "npx prisma studio",
@@ -20,11 +21,13 @@
     "@prisma/client": "^7.10.1",
     "@types/bcrypt": "^6.0.0",
     "bcrypt": "^6.0.0",
+    "bullmq": "^6.4.2",
     "connect-pg-simple": "^10.0.0",
     "cors": "^2.8.6",
     "dotenv": "^18.0.8",
     "express": "^5.3.0",
     "express-session": "^1.19.0",
+    "ioredis": "^6.0.0",
     "multer": "^2.5.0",
     "pg": "^8.23.1"
   },

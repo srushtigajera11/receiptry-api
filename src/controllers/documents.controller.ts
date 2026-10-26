@@ -1,9 +1,9 @@
 import type {Request,Response,NextFunction} from "express";
 import { createHash, randomUUID } from "node:crypto";
 import { AuditEventType, DocumentStatus, type Prisma } from "@prisma/client";
-import  prisma  from "../lib/prisma.js";
-import { storage } from "../storage/index.js";
-import { detectFileType, sanitizeFilename } from "../lib/file-type.js";
+import  prisma  from "../lib/prisma.ts";
+import { storage } from "../storage/index.ts";
+import { detectFileType, sanitizeFilename } from "../lib/file-type.ts";
 
 const DOCUMENT_STATUSES = Object.values(DocumentStatus);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
