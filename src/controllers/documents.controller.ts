@@ -4,6 +4,7 @@ import { AuditEventType, DocumentStatus, type Prisma } from "@prisma/client";
 import  prisma  from "../lib/prisma.ts";
 import { storage } from "../storage/index.ts";
 import { detectFileType, sanitizeFilename } from "../lib/file-type.ts";
+import { requestProcessing } from "../services/processing.ts";
 
 const DOCUMENT_STATUSES = Object.values(DocumentStatus);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -167,11 +168,71 @@ export async function uploadDocument(req:Request,res:Response,next:NextFunction)
             }),
         ]);
 
-        return res.status(201).json({ document, duplicateOf: duplicate });
+        // Queue extraction. If Redis is down the upload still succeeds; the
+        // document stays "uploaded" and can be processed later via /process.
+        let processingQueued = false;
+        try {
+            const result = await requestProcessing({
+                documentId, organizationId, actorUserId: req.user!.id, isRetry: false,
+            });
+            processingQueued = result.queued;
+        } catch (queueError) {
+            console.error("Could not queue extraction:", (queueError as Error).message);
+        }
+
+        return res.status(201).json({
+            document: processingQueued ? { ...document, status: DocumentStatus.processing } : document,
+            duplicateOf: duplicate,
+            processingQueued,
+        });
     } catch (error) {
         // Don't leave an orphaned file behind if the database write failed
         if (saved) await storage.delete(storageKey).catch(() => {});
         return next(error);
+    }
+}
+
+// POST /api/documents/:id/process — start or retry extraction (idempotent).
+// 202 when queued (or already queued), 409 when the document is past extraction.
+export async function processDocument(req:Request,res:Response,next:NextFunction){
+    try {
+        const id = String(req.params.id);
+        if (!UUID_PATTERN.test(id)) {
+            return res.status(404).json({ error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." } });
+        }
+
+        let result;
+        try {
+            result = await requestProcessing({
+                documentId: id,
+                organizationId: req.organizationId!,
+                actorUserId: req.user!.id,
+                isRetry: true,
+            });
+        } catch {
+            return res.status(503).json({
+                error: { code: "QUEUE_UNAVAILABLE", message: "Processing is temporarily unavailable. Please try again." },
+            });
+        }
+
+        if (result.queued) {
+            return res.status(202).json({ status: result.status, queued: true });
+        }
+        if (result.reason === "NOT_FOUND") {
+            return res.status(404).json({ error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." } });
+        }
+        if (result.reason === "ALREADY_PROCESSING") {
+            // Same outcome as a fresh request: the document is being processed
+            return res.status(202).json({ status: result.status, queued: false });
+        }
+        return res.status(409).json({
+            error: {
+                code: "DOCUMENT_ALREADY_PROCESSED",
+                message: `This document is already ${result.status.replace("_", " ")} and can't be processed again.`,
+            },
+        });
+    } catch (error) {
+        next(error);
     }
 }
 
