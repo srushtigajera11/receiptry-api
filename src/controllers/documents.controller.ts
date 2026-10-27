@@ -5,6 +5,7 @@ import  prisma  from "../lib/prisma.ts";
 import { storage } from "../storage/index.ts";
 import { detectFileType, sanitizeFilename } from "../lib/file-type.ts";
 import { requestProcessing } from "../services/processing.ts";
+import { validateExpense, type ValidationIssue } from "../lib/validation.ts";
 
 const DOCUMENT_STATUSES = Object.values(DocumentStatus);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -273,6 +274,108 @@ export async function getDocumentFile(req:Request,res:Response,next:NextFunction
 
         object.stream.on("error", next);
         object.stream.pipe(res);
+    } catch (error) {
+        next(error);
+    }
+}
+
+// GET /api/documents/:id — everything the detail page needs: metadata,
+// processing info, the extracted record, validation issues and possible
+// duplicates. Org-scoped like every other document route.
+export async function getDocument(req:Request,res:Response,next:NextFunction){
+    try {
+        const id = String(req.params.id);
+        const organizationId = req.organizationId!;
+        const notFound = () => res.status(404).json({
+            error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." },
+        });
+        if (!UUID_PATTERN.test(id)) return notFound();
+
+        const document = await prisma.document.findFirst({
+            where: { id, organizationId },
+            select: {
+                id: true,
+                originalFilename: true,
+                contentType: true,
+                sizeBytes: true,
+                status: true,
+                failureCode: true,
+                attemptCount: true,
+                createdAt: true,
+                updatedAt: true,
+                storageKey: true,
+                sha256: true,
+                uploadedBy: { select: { email: true } },
+                // extractionPayload is deliberately not selected (restricted, spec §10)
+                expense: {
+                    select: {
+                        supplierName: true,
+                        supplierTaxId: true,
+                        documentNumber: true,
+                        issueDate: true,
+                        currencyCode: true,
+                        subtotalMinor: true,
+                        taxMinor: true,
+                        totalMinor: true,
+                        confidenceByField: true,
+                        reviewStatus: true,
+                        approvedAt: true,
+                        approvedBy: { select: { email: true } },
+                        updatedAt: true,
+                    },
+                },
+            },
+        });
+        if (!document) return notFound();
+
+        const { storageKey, sha256, expense, ...meta } = document;
+
+        // Possible duplicates (§12): same file bytes, or same supplier + number + date + total.
+        // Shown as warnings — the reviewer decides.
+        const sameFile = await prisma.document.findMany({
+            where: { organizationId, sha256, NOT: { id } },
+            select: { id: true, originalFilename: true, status: true },
+            take: 5,
+        });
+        const sameDetails = expense?.supplierName && expense.issueDate && expense.totalMinor !== null
+            ? await prisma.expenseRecord.findMany({
+                where: {
+                    organizationId,
+                    NOT: { documentId: id },
+                    supplierName: { equals: expense.supplierName, mode: "insensitive" },
+                    documentNumber: expense.documentNumber,
+                    issueDate: expense.issueDate,
+                    totalMinor: expense.totalMinor,
+                },
+                select: { document: { select: { id: true, originalFilename: true, status: true } } },
+                take: 5,
+            })
+            : [];
+
+        const duplicates = [
+            ...sameFile.map((d) => ({ ...d, reason: "SAME_FILE" as const })),
+            ...sameDetails
+                .map((e) => ({ ...e.document, reason: "SAME_DETAILS" as const }))
+                .filter((d) => !sameFile.some((f) => f.id === d.id)),
+        ];
+
+        const issues: ValidationIssue[] = expense ? validateExpense(expense) : [];
+        if (duplicates.length > 0) {
+            issues.push({
+                code: "POSSIBLE_DUPLICATE",
+                severity: "warning",
+                message: duplicates.length === 1
+                    ? `This may be a duplicate of "${duplicates[0]!.originalFilename}".`
+                    : `This may duplicate ${duplicates.length} other documents.`,
+            });
+        }
+
+        res.json({
+            document: { ...meta, fileAvailable: await storage.exists(storageKey) },
+            expense,
+            issues,
+            duplicates,
+        });
     } catch (error) {
         next(error);
     }

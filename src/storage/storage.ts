@@ -8,6 +8,8 @@ export interface StorageAdapter {
   save(key: string, data: Buffer): Promise<void>;
   /** Opens a read stream, or returns null when the object doesn't exist. */
   read(key: string): Promise<{ stream: Readable; size: number } | null>;
+  /** True if an object is stored under `key`. */
+  exists(key: string): Promise<boolean>;
   /** Deletes the object; succeeds silently if it is already gone. */
   delete(key: string): Promise<void>;
 }

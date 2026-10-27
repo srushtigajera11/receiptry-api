@@ -41,6 +41,14 @@ export class LocalStorageAdapter implements StorageAdapter {
     }
   }
 
+  async exists(key: string) {
+    try {
+      return (await fsp.stat(this.resolve(key))).isFile();
+    } catch {
+      return false;
+    }
+  }
+
   async delete(key: string) {
     await fsp.rm(this.resolve(key), { force: true });
   }
