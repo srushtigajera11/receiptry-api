@@ -8,6 +8,25 @@ import { requestProcessing } from "../services/processing.ts";
 import { validateExpense, type ValidationIssue } from "../lib/validation.ts";
 
 const DOCUMENT_STATUSES = Object.values(DocumentStatus);
+
+// The expense fields clients may see — used by GET /:id and PATCH /:id/record
+// so both return the same shape. extractionPayload, internal ids and the
+// organization are deliberately left out (restricted, spec §10).
+const EXPENSE_DETAIL_SELECT = {
+    supplierName: true,
+    supplierTaxId: true,
+    documentNumber: true,
+    issueDate: true,
+    currencyCode: true,
+    subtotalMinor: true,
+    taxMinor: true,
+    totalMinor: true,
+    confidenceByField: true,
+    reviewStatus: true,
+    approvedAt: true,
+    approvedBy: { select: { email: true } },
+    updatedAt: true,
+} satisfies Prisma.ExpenseRecordSelect;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Parses a positive whole number from a query value, falling back if invalid.
@@ -306,24 +325,7 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
                 storageKey: true,
                 sha256: true,
                 uploadedBy: { select: { email: true } },
-                // extractionPayload is deliberately not selected (restricted, spec §10)
-                expense: {
-                    select: {
-                        supplierName: true,
-                        supplierTaxId: true,
-                        documentNumber: true,
-                        issueDate: true,
-                        currencyCode: true,
-                        subtotalMinor: true,
-                        taxMinor: true,
-                        totalMinor: true,
-                        confidenceByField: true,
-                        reviewStatus: true,
-                        approvedAt: true,
-                        approvedBy: { select: { email: true } },
-                        updatedAt: true,
-                    },
-                },
+                expense: { select: EXPENSE_DETAIL_SELECT },
             },
         });
         if (!document) return notFound();
@@ -379,4 +381,238 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
     } catch (error) {
         next(error);
     }
+}
+
+
+const EDITABLE_EXPENSE_FIELDS = [
+  "supplierName",
+  "documentNumber",
+  "issueDate",
+  "currencyCode",
+  "subtotalMinor",
+  "taxMinor",
+  "totalMinor",
+] as const;
+
+type EditableExpenseField = (typeof EDITABLE_EXPENSE_FIELDS)[number];
+
+function parseNullableText(
+  value: unknown,
+  field: string,
+  maxLength: number,
+): string | null {
+  if (value === null || value === "") return null;
+
+  if (typeof value !== "string") {
+    throw new Error(`${field} must be text or null.`);
+  }
+
+  const normalized = value.trim();
+
+  if (normalized.length > maxLength) {
+    throw new Error(`${field} must be at most ${maxLength} characters.`);
+  }
+
+  return normalized || null;
+}
+
+function parseNullableMinor(value: unknown, field: string): number | null {
+  if (value === null || value === "") return null;
+
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value)
+  ) {
+    throw new Error(`${field} must be an integer minor-unit amount or null.`);
+  }
+
+  return value;
+}
+
+function parseNullableDate(value: unknown): Date | null {
+  if (value === null || value === "") return null;
+
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(value)
+  ) {
+    throw new Error("Issue date must use YYYY-MM-DD format or be null.");
+  }
+
+  const date = new Date(`${value}T00:00:00.000Z`);
+
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) {
+    throw new Error("Issue date is invalid.");
+  }
+
+  return date;
+}
+
+// PATCH /api/documents/:id/record
+export async function updateExpenseRecord(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) {
+  try {
+    const id = String(req.params.id);
+
+    if (!UUID_PATTERN.test(id)) {
+      return res.status(404).json({
+        error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." },
+      });
+    }
+
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return res.status(400).json({
+        error: { code: "INVALID_BODY", message: "A JSON object is required." },
+      });
+    }
+
+    const input = req.body as Record<string, unknown>;
+    const allowed = new Set<string>(EDITABLE_EXPENSE_FIELDS);
+
+    // Reject unknown fields rather than silently accepting them.
+    if (Object.keys(input).some((key) => !allowed.has(key))) {
+      return res.status(400).json({
+        error: {
+          code: "INVALID_FIELDS",
+          message: "The request contains unsupported fields.",
+        },
+      });
+    }
+
+    // This endpoint updates the complete editable form.
+    if (EDITABLE_EXPENSE_FIELDS.some((key) => !(key in input))) {
+      return res.status(400).json({
+        error: {
+          code: "MISSING_FIELDS",
+          message: "All editable expense fields must be supplied.",
+        },
+      });
+    }
+
+    let data: {
+      supplierName: string | null;
+      documentNumber: string | null;
+      issueDate: Date | null;
+      currencyCode: string | null;
+      subtotalMinor: number | null;
+      taxMinor: number | null;
+      totalMinor: number | null;
+    };
+
+    try {
+      data = {
+        supplierName: parseNullableText(input.supplierName, "Supplier", 255),
+        documentNumber: parseNullableText(input.documentNumber, "Document number", 100),
+        issueDate: parseNullableDate(input.issueDate),
+        currencyCode: parseNullableText(input.currencyCode, "Currency", 3)?.toUpperCase() ?? null,
+        subtotalMinor: parseNullableMinor(input.subtotalMinor, "Subtotal"),
+        taxMinor: parseNullableMinor(input.taxMinor, "Tax"),
+        totalMinor: parseNullableMinor(input.totalMinor, "Total"),
+      };
+    } catch (error) {
+      return res.status(400).json({
+        error: {
+          code: "INVALID_EXPENSE_FIELDS",
+          message: error instanceof Error ? error.message : "Invalid expense fields.",
+        },
+      });
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      const document = await tx.document.findFirst({
+        where: { id, organizationId: req.organizationId! },
+        select: {
+          id: true,
+          expense: true,
+        },
+      });
+
+      if (!document || !document.expense) {
+        return { kind: "NOT_FOUND" as const };
+      }
+
+      const current = document.expense;
+
+      if (current.reviewStatus !== "needs_review") {
+        return { kind: "LOCKED" as const };
+      }
+
+      const before: Record<string, string | number | null> = {};
+      const after: Record<string, string | number | null> = {};
+
+      for (const key of EDITABLE_EXPENSE_FIELDS) {
+        const oldValue = current[key];
+        const newValue = data[key];
+
+        const oldComparable =
+          oldValue instanceof Date
+            ? oldValue.toISOString().slice(0, 10)
+            : oldValue;
+
+        const newComparable =
+          newValue instanceof Date
+            ? newValue.toISOString().slice(0, 10)
+            : newValue;
+
+        if (oldComparable !== newComparable) {
+          before[key] = oldComparable as string | number | null;
+          after[key] = newComparable as string | number | null;
+        }
+      }
+
+      const changed = Object.keys(after).length > 0;
+
+      // Return only the client-visible fields (never extractionPayload)
+      const updated = changed
+        ? await tx.expenseRecord.update({
+            where: { documentId: id },
+            data,
+            select: EXPENSE_DETAIL_SELECT,
+          })
+        : await tx.expenseRecord.findUniqueOrThrow({
+            where: { documentId: id },
+            select: EXPENSE_DETAIL_SELECT,
+          });
+
+      if (changed) {
+        await tx.auditEvent.create({
+          data: {
+            organizationId: req.organizationId!,
+            documentId: id,
+            actorUserId: req.user!.id,
+            eventType: AuditEventType.field_edited,
+            before: before as Prisma.InputJsonValue,
+            after: after as Prisma.InputJsonValue,
+          },
+        });
+      }
+
+      return { kind: "OK" as const, expense: updated };
+    });
+
+    if (result.kind === "NOT_FOUND") {
+      return res.status(404).json({
+        error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." },
+      });
+    }
+
+    if (result.kind === "LOCKED") {
+      return res.status(409).json({
+        error: {
+          code: "EXPENSE_NOT_EDITABLE",
+          message: "Only expenses awaiting review can be edited.",
+        },
+      });
+    }
+
+    return res.json({
+      expense: result.expense,
+      issues: validateExpense(result.expense),
+    });
+  } catch (error) {
+    next(error);
+  }
 }
