@@ -1,6 +1,6 @@
 import type {Request,Response,NextFunction} from "express";
 import { createHash, randomUUID } from "node:crypto";
-import { AuditEventType, DocumentStatus, type Prisma } from "@prisma/client";
+import { AuditEventType, DocumentStatus, ReviewStatus, type Prisma } from "@prisma/client";
 import  prisma  from "../lib/prisma.ts";
 import { storage } from "../storage/index.ts";
 import { detectFileType, sanitizeFilename } from "../lib/file-type.ts";
@@ -372,11 +372,28 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
             });
         }
 
+        // Audit trail for the timeline (oldest first). before/after hold only
+        // workflow fields and edited values — never extraction payloads.
+        const events = await prisma.auditEvent.findMany({
+            where: { documentId: id, organizationId },
+            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+            take: 200,
+            select: {
+                id: true,
+                eventType: true,
+                before: true,
+                after: true,
+                createdAt: true,
+                actor: { select: { email: true } },
+            },
+        });
+
         res.json({
             document: { ...meta, fileAvailable: await storage.exists(storageKey) },
             expense,
             issues,
             duplicates,
+            events,
         });
     } catch (error) {
         next(error);
@@ -612,6 +629,232 @@ export async function updateExpenseRecord(
       expense: result.expense,
       issues: validateExpense(result.expense),
     });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function approveExpenseRecord(req:Request ,res:Response,next:NextFunction){
+  const id = String(req.params.id);
+  const organizationId = req.organizationId!;
+  const actorUserId = req.user!.id;
+
+  if(!UUID_PATTERN.test(id)){
+    return res.status(404).json({
+      error :{
+        code: "DOCUMENT_NOT_FOUND",
+        message:"Document not found.",
+      },
+    });
+   
+  }
+  try{
+    const result = await prisma.$transaction(async (tx)=>{
+      const document = await tx.document.findFirst({
+        where : {id,organizationId},
+        select:{
+          id:true,
+          status:true,
+          expense:true,
+        },
+      });
+       if(!document || !document.expense){
+      return {kind : "NOT_FOUND" as const};
+    }
+    const expense = document.expense;
+    if(
+      document.status !== DocumentStatus.needs_review ||
+      expense.reviewStatus !== "needs_review"
+    ){
+      return {kind : "LOCKED" as const};
+    }
+    const issues = validateExpense(expense);
+    const errors = issues.filter(
+      (issue)=> issue.severity === "error",
+    );
+    if(errors.length > 0){
+      return{
+        kind : "VALIDATION_FAILED" as const,
+        issues,
+      };
+    }
+    const approvedAt = new Date();
+
+    const expenseUpdate = await tx.expenseRecord.updateMany({
+      where:{
+        documentId : id,
+        organizationId,
+        reviewStatus : "needs_review",
+      },
+      data : {
+        reviewStatus : "approved",
+        approvedByUserId : actorUserId,
+        approvedAt,
+      },
+    });
+    if(expenseUpdate.count !== 1){
+      throw new Error("APPROVAL_CONFLICT");
+    }
+
+    // Guard on the *current* status (needs_review). This used to check
+    // `status: approved`, which never matched → count 0 → APPROVAL_CONFLICT (409)
+    const documentUpdate = await tx.document.updateMany({
+      where : {
+        id,
+        organizationId,
+        status : DocumentStatus.needs_review,
+      },
+      data:{
+        status : DocumentStatus.approved,
+      },
+    });
+
+    if(documentUpdate.count !== 1){
+      throw new Error("APPROVAL_CONFLICT");
+    }
+    await tx.auditEvent.create({
+      data:{
+        organizationId,
+        documentId : id,
+        actorUserId,
+        eventType:AuditEventType.approved,
+        before:{
+          documentStatus : document.status,
+          reviewStatus : expense.reviewStatus,
+        },
+        after : {
+          documentStatus : DocumentStatus.approved,
+          reviewStatus : "approved",
+          approvedByUserId: actorUserId,
+          approvedAt: approvedAt.toISOString(),
+          },
+        },
+      });
+
+      const approvedExpense = await tx.expenseRecord.findUniqueOrThrow({
+        where: { documentId: id },
+        select: EXPENSE_DETAIL_SELECT,
+      });
+
+      return {
+        kind: "OK" as const,
+        expense: approvedExpense,
+      };
+    });
+
+    if (result.kind === "NOT_FOUND") {
+      return res.status(404).json({
+        error: {
+          code: "DOCUMENT_NOT_FOUND",
+          message: "Document not found.",
+        },
+      });
+    }
+
+    if (result.kind === "LOCKED") {
+      return res.status(409).json({
+        error: {
+          code: "EXPENSE_NOT_APPROVABLE",
+          message: "Only documents awaiting review can be approved.",
+        },
+      });
+    }
+
+    if (result.kind === "VALIDATION_FAILED") {
+      return res.status(422).json({
+        error: {
+          code: "EXPENSE_VALIDATION_FAILED",
+          message: "Fix all validation errors before approving this expense.",
+        },
+        issues: result.issues,
+      });
+    }
+
+    return res.json({
+      expense: result.expense,
+      status: DocumentStatus.approved,
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "APPROVAL_CONFLICT"
+    ) {
+      return res.status(409).json({
+        error: {
+          code: "APPROVAL_CONFLICT",
+          message: "This document changed during approval. Refresh and try again.",
+        },
+      });
+    }
+
+    next(error);
+  }
+}
+// POST /api/documents/:id/archive — takes a document out of the active
+// workflow without deleting anything (spec: "archive without deleting history").
+// Allowed from any status except `processing` (a job is running) and `archived`.
+export async function archiveDocument(req:Request,res:Response,next:NextFunction){
+  try {
+    const id = String(req.params.id);
+    const organizationId = req.organizationId!;
+    const actorUserId = req.user!.id;
+
+    if (!UUID_PATTERN.test(id)) {
+      return res.status(404).json({ error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." } });
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      const document = await tx.document.findFirst({
+        where: { id, organizationId },
+        select: { status: true, expense: { select: { reviewStatus: true } } },
+      });
+      if (!document) return { kind: "NOT_FOUND" as const };
+      if (document.status === DocumentStatus.archived) return { kind: "ALREADY_ARCHIVED" as const };
+      if (document.status === DocumentStatus.processing) return { kind: "PROCESSING" as const };
+
+      // Guarded by the status we just read, so a concurrent change can't be overwritten
+      const updated = await tx.document.updateMany({
+        where: { id, organizationId, status: document.status },
+        data: { status: DocumentStatus.archived },
+      });
+      if (updated.count !== 1) return { kind: "CONFLICT" as const };
+
+      if (document.expense) {
+        await tx.expenseRecord.update({
+          where: { documentId: id },
+          data: { reviewStatus: ReviewStatus.archived },
+        });
+      }
+
+      await tx.auditEvent.create({
+        data: {
+          organizationId,
+          documentId: id,
+          actorUserId,
+          eventType: AuditEventType.archived,
+          before: { documentStatus: document.status, reviewStatus: document.expense?.reviewStatus ?? null },
+          after: { documentStatus: DocumentStatus.archived, reviewStatus: document.expense ? ReviewStatus.archived : null },
+        },
+      });
+      return { kind: "OK" as const };
+    });
+
+    switch (result.kind) {
+      case "NOT_FOUND":
+        return res.status(404).json({ error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." } });
+      case "ALREADY_ARCHIVED":
+        return res.status(409).json({ error: { code: "ALREADY_ARCHIVED", message: "This document is already archived." } });
+      case "PROCESSING":
+        return res.status(409).json({
+          error: { code: "DOCUMENT_PROCESSING", message: "Wait for processing to finish before archiving this document." },
+        });
+      case "CONFLICT":
+        return res.status(409).json({
+          error: { code: "ARCHIVE_CONFLICT", message: "This document changed while archiving. Refresh and try again." },
+        });
+      default:
+        return res.json({ status: DocumentStatus.archived });
+    }
   } catch (error) {
     next(error);
   }

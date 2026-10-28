@@ -27,6 +27,28 @@ app.use(
 app.use(express.json());
 
 app.use(
+  (
+    error: Error & { status?: number; type?: string },
+    _req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (error.type === "entity.parse.failed") {
+      console.error("Invalid JSON received:", error.message);
+
+      return res.status(400).json({
+        error: {
+          code: "INVALID_JSON",
+          message: "Request body contains invalid JSON.",
+        },
+      });
+    }
+
+    next(error);
+  }
+);
+
+app.use(
   session({
     name: "connect.sid",
     store: new PgSession({
