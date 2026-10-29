@@ -7,6 +7,7 @@ import connectPgSimple from "connect-pg-simple";
 import prisma, { pool } from "./lib/prisma.ts";
 import authRoutes from "./routes/auth.routes.ts";
 import documentsRouter from "./routes/documents.routes.ts";
+import exportsRouter from "./routes/exports.routes.ts";
 
 const app = express();
 
@@ -93,6 +94,7 @@ app.get("/api/health/db", async (_req, res, next) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/documents", documentsRouter);
+app.use("/api/exports", exportsRouter);
 
 // Centralized error handler: don't expose internal errors to clients.
 app.use(

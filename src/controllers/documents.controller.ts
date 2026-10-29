@@ -6,6 +6,7 @@ import { storage } from "../storage/index.ts";
 import { detectFileType, sanitizeFilename } from "../lib/file-type.ts";
 import { requestProcessing } from "../services/processing.ts";
 import { validateExpense, type ValidationIssue } from "../lib/validation.ts";
+import { buildDocumentWhere, FilterError, parseDocumentFilters, type DocumentFilters } from "../lib/document-filters.ts";
 
 const DOCUMENT_STATUSES = Object.values(DocumentStatus);
 
@@ -42,23 +43,21 @@ export async function listDocuments(req:Request,res:Response,next:NextFunction){
         const page = parsePositiveInt(req.query.page, 1);
         const limit = Math.min(50, parsePositiveInt(req.query.limit, 10));
 
-        const statusParam = req.query.status;
-        let status: DocumentStatus | undefined;
-        if (statusParam !== undefined && statusParam !== "") {
-            if (typeof statusParam !== "string" || !DOCUMENT_STATUSES.includes(statusParam as DocumentStatus)) {
-                return res.status(400).json({
-                    error: {
-                        code: "INVALID_STATUS",
-                        message: `status must be one of: ${DOCUMENT_STATUSES.join(", ")}`,
-                    },
-                });
+        // Search + filters (shared with the CSV export so both select the same records)
+        let filters: DocumentFilters;
+        try {
+            filters = parseDocumentFilters(req.query as Record<string, unknown>);
+        } catch (error) {
+            if (error instanceof FilterError) {
+                return res.status(400).json({ error: { code: error.code, message: error.message } });
             }
-            status = statusParam as DocumentStatus;
+            throw error;
         }
 
-        // Tenant boundary (FR-8): every query is scoped to the session's org.
-        const orgScope: Prisma.DocumentWhereInput = { organizationId: req.organizationId! };
-        const where: Prisma.DocumentWhereInput = status ? { ...orgScope, status } : orgScope;
+        const organizationId = req.organizationId!;
+        const where = buildDocumentWhere(organizationId, filters);
+        // Tab counts use the same search/date/amount filters, but every status
+        const whereAllStatuses = buildDocumentWhere(organizationId, filters, { includeStatus: false });
 
         const [documents, total, grouped] = await Promise.all([
             prisma.document.findMany({
@@ -86,10 +85,10 @@ export async function listDocuments(req:Request,res:Response,next:NextFunction){
                 },
             }),
             prisma.document.count({ where }),
-            // Per-status totals for the filter tabs (always across all statuses)
+            // Per-status totals for the filter tabs (same filters, every status)
             prisma.document.groupBy({
                 by: ["status"],
-                where: orgScope,
+                where: whereAllStatuses,
                 _count: { _all: true },
             }),
         ]);
