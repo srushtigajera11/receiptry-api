@@ -1,0 +1,115 @@
+# Receiptry API
+
+Backend for **Receiptry — Invoice Review Workbench**: upload invoices and receipts, extract their fields in a background worker, review and correct them side by side with the original, approve them with a full audit trail, and export approved expenses as CSV.
+
+Frontend: [receiptry-front](https://github.com/srushtigajera11/receiptry-front) · Deployment: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+
+## Architecture
+
+```mermaid
+flowchart LR
+  FE[Next.js frontend] -->|/api/* rewrite, session cookie| API[Express API]
+  API --> DB[(PostgreSQL · Neon)]
+  API -->|enqueue| Q[(Redis · Upstash<br/>BullMQ)]
+  Q --> W[Extraction worker]
+  W --> DB
+  API <--> S[(Object storage · R2<br/>or local disk)]
+  W --> S
+```
+
+**Document lifecycle:** `uploaded → processing → needs_review → approved → archived` (or `failed`, retryable). Every transition is a status-guarded database update and writes an audit event, so retries, double clicks and stalled jobs can't create duplicates.
+
+## Features
+
+- **Auth & tenancy** — email/password (bcrypt), server-side sessions in Postgres, every query scoped to the user's organization; login rate limiting
+- **Uploads** — PDF/JPG/PNG ≤ 10 MB, type detected from the file bytes, SHA-256 duplicate warning, opaque storage keys; multipart (local) or **direct-to-R2 with signed URLs** (production)
+- **Processing** — BullMQ queue + worker, pluggable `Extractor` (mock today), retries with backoff, idempotent retry endpoint, crash recovery
+- **Review** — validation rules (missing fields, currency, negative amounts, subtotal + tax ≠ total, low confidence, duplicates), field editing with before/after audit
+- **Approval & archive** — server re-validation, transactional state changes, audit timeline
+- **Search & export** — filters (supplier/file/number, dates, amounts, status) shared by the list and a streamed **CSV export** with RFC 4180 escaping and formula-injection protection
+
+## Tech stack
+
+Node 24 · Express 5 · TypeScript (ESM, run natively by Node) · Prisma 7 + `@prisma/adapter-pg` · PostgreSQL (Neon) · BullMQ + ioredis (Upstash) · AWS SDK v3 (Cloudflare R2) · multer · helmet · express-rate-limit
+
+## Getting started
+
+Requirements: Node ≥ 22.18 (24 recommended), a Postgres database (Neon), a Redis URL (Upstash).
+
+```bash
+npm install
+cp .env.example .env          # fill in DATABASE_URL(_UNPOOLED), REDIS_URL, SESSION_SECRET
+npx prisma generate
+npm run db:deploy             # apply migrations
+npm run db:seed               # demo org, user and 8 documents with sample PDFs
+```
+
+Run the API and the worker in two terminals:
+
+```bash
+npm run dev            # API on http://localhost:4000 (reloads on change)
+npm run dev:worker     # extraction worker
+```
+
+Demo login: `demo@receiptry.com` / `demo1234`. Without `S3_BUCKET` files are stored in `./uploads`.
+
+## Scripts
+
+| Script | What it does |
+|---|---|
+| `dev` / `dev:worker` | API / worker with auto-reload (tsx) |
+| `start` / `start:worker` | Production: `node src/server.ts` / `node src/worker.ts` |
+| `build` | `prisma generate` |
+| `typecheck` | `tsc --noEmit` |
+| `db:migrate` | Create + apply a migration (development) |
+| `db:deploy` | Apply pending migrations (production) |
+| `db:seed` | Demo data (idempotent, never deletes history) |
+| `storage:check` | Verify the configured storage incl. signed URLs |
+
+## API
+
+All routes except `/api/health*` and `/api/auth/login|logout` require a session. Errors use `{ "error": { "code", "message" } }`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/health`, `/api/health/db` | Liveness / database check |
+| POST | `/api/auth/login` · `/logout` · GET `/me` | Session auth |
+| GET | `/api/documents` | List with `page`, `limit`, `status`, `search`, `dateFrom`, `dateTo`, `minAmount`, `maxAmount`; returns `statusCounts` |
+| POST | `/api/documents` | Multipart upload (field `file`) |
+| POST | `/api/documents/uploads` · `/uploads/complete` | Direct-to-storage upload: signed PUT URL + ticket, then confirm |
+| GET | `/api/documents/:id` | Detail: metadata, expense, validation issues, duplicates, audit events |
+| GET | `/api/documents/:id/file` | Original file (stream, or redirect to a signed URL) · `?download=1` |
+| POST | `/api/documents/:id/process` | Start / retry extraction (idempotent) |
+| PATCH | `/api/documents/:id/record` | Save edited fields (audited) |
+| POST | `/api/documents/:id/approve` · `/archive` | Approve (re-validated) / archive |
+| GET | `/api/exports/expenses.csv` | CSV of approved, non-archived expenses (same filters) |
+
+## Project structure
+
+```
+src/
+  server.ts            HTTP server (+ optional in-process worker, graceful shutdown)
+  worker.ts            Worker process entry
+  app.ts               Express app: security headers, sessions, routes, errors
+  routes/ controllers/ HTTP layer
+  services/            processing (idempotent enqueue), uploads (register document)
+  workers/             extraction worker
+  extraction/          Extractor interface + MockExtractor
+  storage/             StorageAdapter: local disk / S3-compatible (R2)
+  lib/                 prisma, redis, validation, document filters, CSV, file type, sample PDFs
+prisma/                schema, migrations, seed
+scripts/               storage-check
+```
+
+## Security notes
+
+- Session cookie `HttpOnly`, `SameSite=Lax`, `Secure` in production (proxy-aware via `TRUST_PROXY`)
+- Login rate limit (10 failed attempts per email + IP per 15 min) and a global per-IP limit
+- File type from magic bytes; sanitized display names; opaque keys; private bucket with 5–10 min signed URLs
+- `extractionPayload` is never returned to clients; CSV cells starting with `= + - @` are neutralized
+
+## Limitations
+
+- The extractor is a mock that returns synthetic data; a real provider plugs into `src/extraction`
+- One organization per user in the UI; rate limiting is in-memory (single instance)
+- Amount filters assume 2-decimal currencies

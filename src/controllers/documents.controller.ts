@@ -1,10 +1,11 @@
 import type {Request,Response,NextFunction} from "express";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { AuditEventType, DocumentStatus, ReviewStatus, type Prisma } from "@prisma/client";
 import  prisma  from "../lib/prisma.ts";
 import { storage } from "../storage/index.ts";
 import { detectFileType, sanitizeFilename } from "../lib/file-type.ts";
 import { requestProcessing } from "../services/processing.ts";
+import { registerDocument } from "../services/uploads.ts";
 import { validateExpense, type ValidationIssue } from "../lib/validation.ts";
 import { buildDocumentWhere, FilterError, parseDocumentFilters, type DocumentFilters } from "../lib/document-filters.ts";
 
@@ -134,76 +135,22 @@ export async function uploadDocument(req:Request,res:Response,next:NextFunction)
     const documentId = randomUUID();
     // Opaque key: nothing from the user's filename ends up in the storage path
     const storageKey = `${organizationId}/${documentId}${fileType.extension}`;
-    const sha256 = createHash("sha256").update(file.buffer).digest("hex");
-    const originalFilename = sanitizeFilename(file.originalname, fileType.extension);
 
     let saved = false;
     try {
-        // Same file uploaded before in this org? Still accepted — it's only a warning.
-        const duplicate = await prisma.document.findFirst({
-            where: { organizationId, sha256 },
-            orderBy: { createdAt: "asc" },
-            select: { id: true, originalFilename: true },
-        });
-
         await storage.save(storageKey, file.buffer);
         saved = true;
 
-        const [document] = await prisma.$transaction([
-            prisma.document.create({
-                data: {
-                    id: documentId,
-                    organizationId,
-                    uploadedByUserId: req.user!.id,
-                    storageKey,
-                    originalFilename,
-                    contentType: fileType.contentType,
-                    sizeBytes: file.size,
-                    sha256,
-                    status: DocumentStatus.uploaded,
-                },
-                select: {
-                    id: true,
-                    originalFilename: true,
-                    contentType: true,
-                    sizeBytes: true,
-                    status: true,
-                    createdAt: true,
-                },
-            }),
-            prisma.auditEvent.create({
-                data: {
-                    organizationId,
-                    documentId,
-                    actorUserId: req.user!.id,
-                    eventType: AuditEventType.uploaded,
-                    after: {
-                        originalFilename,
-                        contentType: fileType.contentType,
-                        sizeBytes: file.size,
-                        duplicateOfDocumentId: duplicate?.id ?? null,
-                    },
-                },
-            }),
-        ]);
-
-        // Queue extraction. If Redis is down the upload still succeeds; the
-        // document stays "uploaded" and can be processed later via /process.
-        let processingQueued = false;
-        try {
-            const result = await requestProcessing({
-                documentId, organizationId, actorUserId: req.user!.id, isRetry: false,
-            });
-            processingQueued = result.queued;
-        } catch (queueError) {
-            console.error("Could not queue extraction:", (queueError as Error).message);
-        }
-
-        return res.status(201).json({
-            document: processingQueued ? { ...document, status: DocumentStatus.processing } : document,
-            duplicateOf: duplicate,
-            processingQueued,
+        const result = await registerDocument({
+            documentId,
+            organizationId,
+            userId: req.user!.id,
+            storageKey,
+            data: file.buffer,
+            originalFilename: sanitizeFilename(file.originalname, fileType.extension),
+            fileType,
         });
+        return res.status(201).json(result);
     } catch (error) {
         // Don't leave an orphaned file behind if the database write failed
         if (saved) await storage.delete(storageKey).catch(() => {});
@@ -273,6 +220,27 @@ export async function getDocumentFile(req:Request,res:Response,next:NextFunction
         });
         if (!document) return notFound();
 
+        const disposition = req.query.download === "1" ? "attachment" : "inline";
+
+        // Object storage (R2): redirect to a short-lived signed URL (spec §7) so
+        // the bytes go straight from storage to the browser, not through the
+        // API and the Vercel proxy. Only issued after the org check above.
+        if (storage.createDownloadUrl) {
+            if (!(await storage.exists(document.storageKey))) {
+                return res.status(404).json({
+                    error: { code: "FILE_NOT_FOUND", message: "The original file for this document is not available." },
+                });
+            }
+            const url = await storage.createDownloadUrl(document.storageKey, {
+                filename: document.originalFilename,
+                contentType: document.contentType,
+                disposition,
+                expiresInSeconds: 5 * 60,
+            });
+            res.set("Cache-Control", "private, no-store");
+            return res.redirect(302, url);
+        }
+
         const object = await storage.read(document.storageKey);
         if (!object) {
             return res.status(404).json({
@@ -280,7 +248,6 @@ export async function getDocumentFile(req:Request,res:Response,next:NextFunction
             });
         }
 
-        const disposition = req.query.download === "1" ? "attachment" : "inline";
         const asciiName = document.originalFilename.replace(/[^\x20-\x7e]/g, "_");
         res.set({
             "Content-Type": document.contentType,

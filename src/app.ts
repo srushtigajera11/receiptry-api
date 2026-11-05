@@ -3,13 +3,29 @@ import express from "express";
 import cors from "cors";
 import session from "express-session";
 import connectPgSimple from "connect-pg-simple";
+import helmet from "helmet";
 
 import prisma, { pool } from "./lib/prisma.ts";
 import authRoutes from "./routes/auth.routes.ts";
 import documentsRouter from "./routes/documents.routes.ts";
 import exportsRouter from "./routes/exports.routes.ts";
+import { apiRateLimit } from "./middleware/rate-limit.ts";
 
 const app = express();
+const isProduction = process.env.NODE_ENV === "production";
+
+// Behind proxies (Render's load balancer, and Vercel's rewrite in front of
+// it), req.ip / req.secure must come from X-Forwarded-* headers. TRUST_PROXY
+// is the number of proxy hops: 1 = Render only, 2 = Vercel → Render.
+const trustProxy = Number(process.env.TRUST_PROXY ?? (isProduction ? 1 : 0));
+if (trustProxy > 0) app.set("trust proxy", trustProxy);
+
+// Security headers for a JSON API. CSP, COOP and Origin-Agent-Cluster are off:
+// they only matter for HTML pages (none are served here), and on the streamed
+// PDF (local storage) they made the browser's PDF viewer render a blank frame
+// in the preview iframe (verified: blank with them, renders without).
+app.use(helmet({ contentSecurityPolicy: false, crossOriginOpenerPolicy: false, originAgentCluster: false }));
+app.disable("x-powered-by");
 
 const sessionSecret = process.env.SESSION_SECRET;
 if (!sessionSecret || sessionSecret.length < 32) {
@@ -25,7 +41,8 @@ app.use(
   })
 );
 
-app.use(express.json());
+app.use(express.json({ limit: "100kb" }));
+app.use("/api", apiRateLimit);
 
 app.use(
   (
@@ -61,9 +78,11 @@ app.use(
     secret: sessionSecret,
     resave: false,
     saveUninitialized: false,
+    // Trust X-Forwarded-Proto so the Secure cookie is set behind the proxy
+    proxy: trustProxy > 0,
     cookie: {
       httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
+      secure: isProduction,
       sameSite: "lax",
       maxAge: 1000 * 60 * 60 * 8, // 8 hours
       path: "/",
@@ -75,8 +94,14 @@ app.get("/api/health", (_req, res) => {
   res.json({ status: "ok", message: "Receiptry API is running" });
 });
 
+// Database check. Public, so in production it only says "reachable" —
+// record counts are shown in development only.
 app.get("/api/health/db", async (_req, res, next) => {
   try {
+    if (isProduction) {
+      await prisma.$queryRaw`SELECT 1`;
+      return res.json({ status: "ok", database: "reachable" });
+    }
     const [organizations, users, documents] = await Promise.all([
       prisma.organization.count(),
       prisma.user.count(),

@@ -15,6 +15,9 @@ import { DocumentStatus, ReviewStatus, MemberRole, AuditEventType } from "@prism
 import * as bcrypt from "bcrypt";
 // Reuse the app's client: Prisma 7 requires the PrismaPg driver adapter
 import prisma from "../src/lib/prisma.ts";
+import { createHash } from "node:crypto";
+import { storage } from "../src/storage/index.ts";
+import { makeInvoicePdf, type SampleInvoice } from "../src/lib/sample-pdf.ts";
 
 async function main() {
   console.log("🌱 Seeding database...\n");
@@ -69,6 +72,65 @@ async function main() {
   // --------------------------------------------------------------------------
   // 4. Create sample documents with expense records
   // --------------------------------------------------------------------------
+  // Synthetic invoice PDFs for the demo documents — line items add up to the
+  // seeded expense values (the café receipt's PDF shows the correct total; the
+  // seeded extraction misread it, which is what the mismatch check demos).
+  const INVOICES: Record<string, SampleInvoice> = {
+    "d0000001-0001-4000-8000-000000000001": {
+      supplier: "Office World Supplies", supplierAddress: "14 MG Road, Bengaluru 560001 - GSTIN 29ABCDE1234F1Z5",
+      documentNumber: "INV-2026-0451", issueDate: "2026-10-15", taxLabel: "GST 18%", taxMinor: 44100,
+      lines: [
+        { description: "A4 copier paper (box of 5 reams)", quantity: 10, unitMinor: 12500 },
+        { description: "Laser toner cartridge", quantity: 2, unitMinor: 45000 },
+        { description: "Heavy-duty stapler", quantity: 3, unitMinor: 10000 },
+      ],
+    },
+    "d0000001-0002-4000-8000-000000000002": {
+      supplier: "FastNet Broadband", supplierAddress: "Plot 7, Cyber City, Gurugram 122002 - GSTIN 06FNBPL5521K1Z2",
+      documentNumber: "FB-1029384", issueDate: "2026-10-01", taxLabel: "GST 18%", taxMinor: 15246,
+      lines: [{ description: "Fibre 200 Mbps plan - October 2026", quantity: 1, unitMinor: 84700 }],
+    },
+    "d0000001-0003-4000-8000-000000000003": {
+      supplier: "Cafe Mocha Bistro", supplierAddress: "22 Linking Road, Bandra West, Mumbai 400050",
+      documentNumber: null, issueDate: "2026-10-18", taxLabel: "GST 5%", taxMinor: 6750,
+      lines: [
+        { description: "Business lunch set", quantity: 4, unitMinor: 28000 },
+        { description: "Fresh lime soda", quantity: 4, unitMinor: 5750 },
+      ],
+    },
+    "d0000001-0004-4000-8000-000000000004": {
+      supplier: "PrintPro Cartridges", supplierAddress: "B-12 Okhla Phase II, New Delhi 110020",
+      documentNumber: "PP-55120", issueDate: "2026-10-19", taxLabel: "GST 18%", taxMinor: 13680,
+      lines: [{ description: "Toner cartridge 26A (black)", quantity: 2, unitMinor: 38000 }],
+    },
+    "d0000001-0005-4000-8000-000000000005": {
+      supplier: "QuickShip Logistics", supplierAddress: "Unit 4, Andheri East, Mumbai 400069",
+      documentNumber: "QS-2026-7890", issueDate: "2026-09-28", taxLabel: "GST 18%", taxMinor: 8100,
+      lines: [{ description: "Express parcel delivery (intercity)", quantity: 3, unitMinor: 15000 }],
+    },
+    "d0000001-0006-4000-8000-000000000006": {
+      supplier: "Paper Mart", supplierAddress: "45 Commercial Street, Bengaluru 560001",
+      documentNumber: "SM-3381", issueDate: "2026-10-21", taxLabel: "GST 18%", taxMinor: 25200,
+      lines: [
+        { description: "A5 ruled notebooks", quantity: 20, unitMinor: 4500 },
+        { description: "Gel pens (blue)", quantity: 50, unitMinor: 1000 },
+      ],
+    },
+    "d0000001-0007-4000-8000-000000000007": {
+      supplier: "CloudNest Hosting", supplierAddress: "Level 9, Hitec City, Hyderabad 500081",
+      documentNumber: "CNH-10293", issueDate: "2026-10-01", taxLabel: "GST 18%", taxMinor: 50400,
+      lines: [
+        { description: "VPS 4 vCPU / 8 GB - October 2026", quantity: 1, unitMinor: 250000 },
+        { description: "Daily backups add-on", quantity: 1, unitMinor: 30000 },
+      ],
+    },
+    "d0000001-0008-4000-8000-000000000008": {
+      supplier: "Lakeview Residency", supplierAddress: "Lake Road, Lonavala 410401",
+      documentNumber: "LR-88213", issueDate: "2026-09-10", taxLabel: "GST 12%", taxMinor: 144000,
+      lines: [{ description: "Deluxe room (room-nights, team offsite)", quantity: 8, unitMinor: 150000 }],
+    },
+  };
+
   const sampleDocuments = [
     {
       id: "d0000001-0001-4000-8000-000000000001",
@@ -89,9 +151,9 @@ async function main() {
     },
     {
       id: "d0000001-0002-4000-8000-000000000002",
-      originalFilename: "internet-bill-oct.png",
+      originalFilename: "internet-bill-oct.pdf",
       uploadedAt: new Date("2026-10-03T09:15:00Z"),
-      contentType: "image/png",
+      contentType: "application/pdf",
       status: DocumentStatus.approved,
       expense: {
         supplierName: "FastNet Broadband",
@@ -108,9 +170,9 @@ async function main() {
     },
     {
       id: "d0000001-0003-4000-8000-000000000003",
-      originalFilename: "client-lunch-receipt.jpg",
+      originalFilename: "client-lunch-receipt.pdf",
       uploadedAt: new Date("2026-10-19T13:05:00Z"),
-      contentType: "image/jpeg",
+      contentType: "application/pdf",
       status: DocumentStatus.needs_review,
       expense: {
         supplierName: "Café Mocha Bistro",
@@ -185,20 +247,30 @@ async function main() {
     },
   ];
 
-  // Audit events have no natural unique key, so clear the demo docs' events
-  // first to keep the seed idempotent (safe to run more than once)
-  await prisma.auditEvent.deleteMany({
-    where: { documentId: { in: sampleDocuments.map((d) => d.id) } },
-  });
+  // Audit events have no natural unique key. To stay idempotent without
+  // destroying real history (edits, approvals, exports made in the app), the
+  // starting events are only created for demo documents that have none yet.
 
   for (const doc of sampleDocuments) {
-    const storageKey = `demo/${doc.id}/${doc.originalFilename}`;
-    const fakeSha = doc.id.replace(/-/g, "").padEnd(64, "0");
+    // Real file in storage (local disk or R2) so previews and retries work.
+    // Deterministic PDF → same bytes/hash on every run; only written once.
+    const pdf = makeInvoicePdf(INVOICES[doc.id]!);
+    const storageKey = `demo/${doc.id}.pdf`;
+    if (!(await storage.exists(storageKey))) await storage.save(storageKey, pdf);
+    const sha256 = createHash("sha256").update(pdf).digest("hex");
+    const fileFields = {
+      storageKey,
+      originalFilename: doc.originalFilename,
+      contentType: doc.contentType,
+      sizeBytes: pdf.length,
+      sha256,
+    };
 
     const createdDoc = await prisma.document.upsert({
       where: { id: doc.id },
-      // Keep demo upload dates fixed (rows from older seed runs all shared one timestamp)
-      update: { createdAt: doc.uploadedAt },
+      // Keep demo upload dates fixed and point existing demo rows at the real
+      // file. Workflow fields (status, expense edits) are left untouched.
+      update: { createdAt: doc.uploadedAt, ...fileFields },
       create: {
         createdAt: doc.uploadedAt,
         id: doc.id,
@@ -207,8 +279,8 @@ async function main() {
         storageKey,
         originalFilename: doc.originalFilename,
         contentType: doc.contentType,
-        sizeBytes: 102400, // placeholder
-        sha256: fakeSha,
+        sizeBytes: pdf.length,
+        sha256,
         status: doc.status,
         failureCode: doc.status === DocumentStatus.failed ? "EXTRACTION_TIMEOUT" : null,
         attemptCount:
@@ -216,67 +288,70 @@ async function main() {
       },
     });
 
-    // Create audit event for upload
-    await prisma.auditEvent.create({
-      data: {
-        organizationId: org.id,
-        documentId: createdDoc.id,
-        actorUserId: user.id,
-        eventType: AuditEventType.uploaded,
-      },
-    });
-
-    // Create expense record if the extraction succeeded
-    if (doc.expense) {
-      await prisma.expenseRecord.upsert({
-        where: { documentId: doc.id },
-        update: {},
-        create: {
-          organizationId: org.id,
-          documentId: doc.id,
-          ...doc.expense,
-        },
-      });
-
-      // Audit: extraction completed
+    const hasHistory = (await prisma.auditEvent.count({ where: { documentId: createdDoc.id } })) > 0;
+    if (!hasHistory) {
+      // Create audit event for upload
       await prisma.auditEvent.create({
         data: {
           organizationId: org.id,
           documentId: createdDoc.id,
-          eventType: AuditEventType.extraction_completed,
+          actorUserId: user.id,
+          eventType: AuditEventType.uploaded,
         },
       });
 
-      // Audit: approved / archived (if applicable)
-      if (doc.expense.reviewStatus === ReviewStatus.approved) {
-        await prisma.auditEvent.create({
-          data: {
+      // Create expense record if the extraction succeeded
+      if (doc.expense) {
+        await prisma.expenseRecord.upsert({
+          where: { documentId: doc.id },
+          update: {},
+          create: {
             organizationId: org.id,
-            documentId: createdDoc.id,
-            actorUserId: user.id,
-            eventType: AuditEventType.approved,
+            documentId: doc.id,
+            ...doc.expense,
           },
         });
-      } else if (doc.expense.reviewStatus === ReviewStatus.archived) {
+
+        // Audit: extraction completed
         await prisma.auditEvent.create({
           data: {
             organizationId: org.id,
             documentId: createdDoc.id,
-            actorUserId: user.id,
-            eventType: AuditEventType.archived,
+            eventType: AuditEventType.extraction_completed,
+          },
+        });
+
+        // Audit: approved / archived (if applicable)
+        if (doc.expense.reviewStatus === ReviewStatus.approved) {
+          await prisma.auditEvent.create({
+            data: {
+              organizationId: org.id,
+              documentId: createdDoc.id,
+              actorUserId: user.id,
+              eventType: AuditEventType.approved,
+            },
+          });
+        } else if (doc.expense.reviewStatus === ReviewStatus.archived) {
+          await prisma.auditEvent.create({
+            data: {
+              organizationId: org.id,
+              documentId: createdDoc.id,
+              actorUserId: user.id,
+              eventType: AuditEventType.archived,
+            },
+          });
+        }
+      } else if (doc.status === DocumentStatus.failed) {
+        // Audit: extraction failed
+        await prisma.auditEvent.create({
+          data: {
+            organizationId: org.id,
+            documentId: createdDoc.id,
+            eventType: AuditEventType.extraction_failed,
+            after: { failureCode: "EXTRACTION_TIMEOUT" },
           },
         });
       }
-    } else if (doc.status === DocumentStatus.failed) {
-      // Audit: extraction failed
-      await prisma.auditEvent.create({
-        data: {
-          organizationId: org.id,
-          documentId: createdDoc.id,
-          eventType: AuditEventType.extraction_failed,
-          after: { failureCode: "EXTRACTION_TIMEOUT" },
-        },
-      });
     }
 
     const statusIcon = doc.status === DocumentStatus.approved ? "✅" :

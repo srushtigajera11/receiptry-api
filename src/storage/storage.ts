@@ -12,4 +12,23 @@ export interface StorageAdapter {
   exists(key: string): Promise<boolean>;
   /** Deletes the object; succeeds silently if it is already gone. */
   delete(key: string): Promise<void>;
+
+  /**
+   * Optional: a short-lived URL the browser can PUT the file to directly
+   * (object storage only). Used so large uploads don't pass through the
+   * frontend proxy. The browser must send exactly these headers.
+   */
+  createUploadUrl?(
+    key: string,
+    options: { contentType: string; contentLength: number; expiresInSeconds: number },
+  ): Promise<{ url: string; headers: Record<string, string> }>;
+
+  /**
+   * Optional: a short-lived URL to read the file directly from storage
+   * (spec §7: "short-lived signed URLs"). When missing, the API streams it.
+   */
+  createDownloadUrl?(
+    key: string,
+    options: { filename: string; contentType: string; disposition: "inline" | "attachment"; expiresInSeconds: number },
+  ): Promise<string>;
 }
