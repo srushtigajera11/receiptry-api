@@ -68,12 +68,13 @@ Demo login: `demo@receiptry.com` / `demo1234`. Without `S3_BUCKET` files are sto
 
 ## API
 
-All routes except `/api/health*` and `/api/auth/login|logout` require a session. Errors use `{ "error": { "code", "message" } }`.
+All routes except `/api/health*` and `/api/auth/login|register|logout` require a session. Errors use `{ "error": { "code", "message" } }`.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health`, `/api/health/db` | Liveness / database check |
 | POST | `/api/auth/login` · `/logout` · GET `/me` | Session auth |
+| POST | `/api/auth/register` | Self-service sign-up: `{ organizationName, email, password }` → new organization + owner, logged in (201). 400 with `fields`, 409 `EMAIL_TAKEN`, 403 when `ALLOW_SIGNUPS=false`; 10 attempts / IP / hour |
 | GET | `/api/documents` | List with `page`, `limit`, `status`, `search`, `dateFrom`, `dateTo`, `minAmount`, `maxAmount`; returns `statusCounts` |
 | POST | `/api/documents` | Multipart upload (field `file`) |
 | POST | `/api/documents/uploads` · `/uploads/complete` | Direct-to-storage upload: signed PUT URL + ticket, then confirm |

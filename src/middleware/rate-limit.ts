@@ -32,3 +32,19 @@ export const apiRateLimit = rateLimit({
     res.status(429).json({ error: { code: "RATE_LIMITED", message: "Too many requests. Please slow down." } });
   },
 });
+
+// Sign-up abuse protection for POST /api/auth/register: 10 attempts per client
+// IP per hour (successful or not), so one client can't mass-create accounts
+// or probe which emails are registered. Same in-memory caveat as above.
+export const registerRateLimit = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  keyGenerator: (req) => ipKeyGenerator(req.ip ?? "unknown"),
+  handler: (_req, res) => {
+    res.status(429).json({
+      error: { code: "TOO_MANY_ATTEMPTS", message: "Too many sign-up attempts. Please try again in an hour." },
+    });
+  },
+});

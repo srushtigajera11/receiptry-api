@@ -118,6 +118,7 @@ Render's free plan has no shell, so run the seed from your machine against the *
 | `FRONTEND_URL` | yes | Vercel URL |
 | `TRUST_PROXY` | yes | `2` (Vercel → Render) |
 | `RUN_WORKER_IN_API` | free plan | `true`; `false` with a separate worker service |
+| `ALLOW_SIGNUPS` | no | Self-service sign-up is open by default; set `false` to close `/signup` (existing users can still log in) |
 | `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | yes | R2 values; without `S3_BUCKET` the API uses local disk (dev only) |
 
 Frontend: only `API_URL`.
