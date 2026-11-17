@@ -1,9 +1,12 @@
+import { isValidGstin, looksLikeGstin } from "./gstin.ts";
+
 // Validation rules for extracted/edited expense data (spec §12).
 // Runs on the server for display today (detail page), and will gate edits
 // (Day 7) and approval (Day 8) — so the same rules apply everywhere (FR-5).
 
 export type ExpenseFields = {
   supplierName: string | null;
+  supplierTaxId: string | null;
   documentNumber: string | null;
   issueDate: Date | null;
   currencyCode: string | null;
@@ -21,7 +24,8 @@ export type ValidationIssue = {
     | "TOTAL_MISMATCH"
     | "FUTURE_DATE"
     | "LOW_CONFIDENCE"
-    | "POSSIBLE_DUPLICATE";
+    | "POSSIBLE_DUPLICATE"
+    | "INVALID_TAX_ID";
   /** "error" blocks approval; "warning" is a hint the reviewer should check. */
   severity: "error" | "warning";
   field?: keyof ExpenseFields;
@@ -32,6 +36,7 @@ export const REQUIRED_FOR_APPROVAL = ["supplierName", "issueDate", "currencyCode
 
 const FIELD_LABELS: Record<string, string> = {
   supplierName: "Supplier",
+  supplierTaxId: "GSTIN / tax ID",
   documentNumber: "Document number",
   issueDate: "Issue date",
   currencyCode: "Currency",
@@ -85,6 +90,17 @@ export function validateExpense(fields: ExpenseFields): ValidationIssue[] {
         message: "Subtotal + tax doesn't match the total.",
       });
     }
+  }
+
+  // A GSTIN carries a checksum: a mismatch means a typo or an OCR misread
+  const taxId = fields.supplierTaxId?.trim().toUpperCase();
+  if (taxId && looksLikeGstin(taxId) && !isValidGstin(taxId)) {
+    issues.push({
+      code: "INVALID_TAX_ID",
+      severity: "warning",
+      field: "supplierTaxId",
+      message: "This GSTIN doesn't pass the checksum. Check it against the document.",
+    });
   }
 
   if (fields.issueDate && fields.issueDate.getTime() > Date.now() + 24 * 60 * 60 * 1000) {

@@ -34,6 +34,7 @@ export class MockExtractor implements Extractor {
 
     return {
       supplierName: supplier.supplierName,
+      supplierTaxId: null,
       documentNumber: supplier.prefix ? `${supplier.prefix}-${hash.readUInt16BE(4)}` : null,
       issueDate: `2026-10-${String(day).padStart(2, "0")}`,
       currencyCode: "INR",

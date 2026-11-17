@@ -23,14 +23,15 @@ flowchart LR
 
 - **Auth & tenancy** — email/password (bcrypt), server-side sessions in Postgres, every query scoped to the user's organization; login rate limiting
 - **Uploads** — PDF/JPG/PNG ≤ 10 MB, type detected from the file bytes, SHA-256 duplicate warning, opaque storage keys; multipart (local) or **direct-to-R2 with signed URLs** (production)
-- **Processing** — BullMQ queue + worker, pluggable `Extractor` (mock today), retries with backoff, idempotent retry endpoint, crash recovery
-- **Review** — validation rules (missing fields, currency, negative amounts, subtotal + tax ≠ total, low confidence, duplicates), field editing with before/after audit
+- **Extraction (open source, no paid API)** — digital PDFs are read from their text layer (pdf.js); photos and scanned PDFs go through **Tesseract OCR** (tesseract.js, WebAssembly, English model bundled). A rule-based parser then finds supplier, **GSTIN (checksum-verified)**, invoice number, date (day-first, month names), currency, subtotal, tax (CGST + SGST + IGST…) and total, gives every field a 0–1 confidence and the line it came from, and cross-checks subtotal + tax = total. Anything unsure is flagged for the reviewer
+- **Processing** — BullMQ queue + worker, pluggable `Extractor` (`EXTRACTOR=ocr` default, `mock` for offline work), retries with backoff, idempotent retry endpoint, crash recovery
+- **Review** — validation rules (missing fields, currency, negative amounts, subtotal + tax ≠ total, low confidence, invalid GSTIN checksum, duplicates), field editing with before/after audit
 - **Approval & archive** — server re-validation, transactional state changes, audit timeline
 - **Search & export** — filters (supplier/file/number, dates, amounts, status) shared by the list and a streamed **CSV export** with RFC 4180 escaping and formula-injection protection
 
 ## Tech stack
 
-Node 24 · Express 5 · TypeScript (ESM, run natively by Node) · Prisma 7 + `@prisma/adapter-pg` · PostgreSQL (Neon) · BullMQ + ioredis (Upstash) · AWS SDK v3 (Cloudflare R2) · multer · helmet · express-rate-limit
+Node 24 · Express 5 · TypeScript (ESM, run natively by Node) · tesseract.js + pdf.js + @napi-rs/canvas (OCR) · node:test · Prisma 7 + `@prisma/adapter-pg` · PostgreSQL (Neon) · BullMQ + ioredis (Upstash) · AWS SDK v3 (Cloudflare R2) · multer · helmet · express-rate-limit
 
 ## Getting started
 
@@ -44,12 +45,13 @@ npm run db:deploy             # apply migrations
 npm run db:seed               # demo org, user and 8 documents with sample PDFs
 ```
 
-Run the API and the worker in two terminals:
+Start the API. It also runs the extraction worker, so one terminal is enough:
 
 ```bash
-npm run dev            # API on http://localhost:4000 (reloads on change)
-npm run dev:worker     # extraction worker
+npm run dev            # API + extraction worker on http://localhost:4000 (reloads on change)
 ```
+
+To run the worker as its own process instead, set `RUN_WORKER_IN_API=false` and start `npm run dev:worker` in a second terminal.
 
 Demo login: `demo@receiptry.com` / `demo1234`. Without `S3_BUCKET` files are stored in `./uploads`.
 
@@ -61,6 +63,8 @@ Demo login: `demo@receiptry.com` / `demo1234`. Without `S3_BUCKET` files are sto
 | `start` / `start:worker` | Production: `node src/server.ts` / `node src/worker.ts` |
 | `build` | `prisma generate` |
 | `typecheck` | `tsc --noEmit` |
+| `test` | Unit + end-to-end extraction tests (`node --test`; parser rules, digital PDF, receipt photo, scanned PDF) |
+| `extract:check -- <file>` | Run the extractor on any PDF/JPG/PNG locally and print each field, its confidence and the line it came from |
 | `db:migrate` | Create + apply a migration (development) |
 | `db:deploy` | Apply pending migrations (production) |
 | `db:seed` | Demo data (idempotent, never deletes history) |
@@ -95,11 +99,11 @@ src/
   routes/ controllers/ HTTP layer
   services/            processing (idempotent enqueue), uploads (register document)
   workers/             extraction worker
-  extraction/          Extractor interface + MockExtractor
+  extraction/          Extractor interface, OcrExtractor (ocr/: document reader, Tesseract engine, invoice parser + tests), MockExtractor
   storage/             StorageAdapter: local disk / S3-compatible (R2)
   lib/                 prisma, redis, validation, document filters, CSV, file type, sample PDFs
 prisma/                schema, migrations, seed
-scripts/               storage-check
+scripts/               storage-check, extract-check
 ```
 
 ## Security notes
@@ -111,6 +115,7 @@ scripts/               storage-check
 
 ## Limitations
 
-- The extractor is a mock that returns synthetic data; a real provider plugs into `src/extraction`
+- Extraction is rule-based OCR: very good on digital PDFs, good on clear photos/scans, weak on handwriting, crumpled or angled photos (those become low-confidence drafts to complete by hand). English text only. Any other engine (a local vision model, a cloud API) can implement the `Extractor` interface
+- OCR runs on the API server: ~1–3 s per photo, ~175 MB extra memory while active (measured), freed after 3 idle minutes — fits a 512 MB instance alongside the API
 - One organization per user in the UI; rate limiting is in-memory (single instance)
 - Amount filters assume 2-decimal currencies

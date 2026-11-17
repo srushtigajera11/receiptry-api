@@ -1,6 +1,6 @@
 // =============================================================================
 // Extraction worker — runs in its own process (src/worker.ts, npm run worker)
-// or inside the API when RUN_WORKER_IN_API=true (Render free tier, no paid worker)
+// or inside the API (the default; RUN_WORKER_IN_API=false turns that off)
 // =============================================================================
 // Picks up jobs from the extraction queue, reads the original file, runs the
 // extractor and saves a proposed ExpenseRecord for human review.
@@ -15,7 +15,7 @@ import { AuditEventType, DocumentStatus, ReviewStatus } from "@prisma/client";
 import prisma from "../lib/prisma.ts";
 import { redisConnection } from "../lib/redis.ts";
 import { storage } from "../storage/index.ts";
-import { extractor, ExtractionError } from "../extraction/index.ts";
+import { extractor, extractorName, ExtractionError } from "../extraction/index.ts";
 import { EXTRACTION_QUEUE_NAME, type ExtractionJobData } from "../queues/extraction.queue.ts";
 
 async function processExtraction(job: Job<ExtractionJobData>) {
@@ -60,8 +60,9 @@ async function processExtraction(job: Job<ExtractionJobData>) {
 
       const fields = {
         supplierName: extracted.supplierName,
+        supplierTaxId: extracted.supplierTaxId,
         documentNumber: extracted.documentNumber,
-        issueDate: new Date(`${extracted.issueDate}T00:00:00Z`),
+        issueDate: extracted.issueDate ? new Date(`${extracted.issueDate}T00:00:00Z`) : null,
         currencyCode: extracted.currencyCode,
         subtotalMinor: extracted.subtotalMinor,
         taxMinor: extracted.taxMinor,
@@ -83,7 +84,16 @@ async function processExtraction(job: Job<ExtractionJobData>) {
           organizationId,
           documentId,
           eventType: AuditEventType.extraction_completed,
-          after: { durationMs: Date.now() - startedAt, attempt: job.attemptsMade + 1, provider: "mock" },
+          after: {
+            durationMs: Date.now() - startedAt,
+            attempt: job.attemptsMade + 1,
+            provider: extractorName,
+            // How it was read and how much was found — shown on the document's timeline
+            source: extracted.extractionPayload.source ?? null,
+            fieldsFound: extracted.extractionPayload.fieldsFound ?? null,
+            fieldsTotal: extracted.extractionPayload.fieldsTotal ?? null,
+            averageConfidence: extracted.extractionPayload.averageLineConfidence ?? null,
+          },
         },
       });
       return true;

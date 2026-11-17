@@ -11,6 +11,8 @@
     "start:worker": "node src/worker.ts",
     "build": "prisma generate",
     "typecheck": "tsc --noEmit",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "extract:check": "node scripts/extract-check.ts",
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:seed": "prisma db seed",
@@ -25,8 +27,10 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1161.0",
     "@aws-sdk/s3-request-presigner": "^3.1161.0",
+    "@napi-rs/canvas": "^1.1.1",
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
+    "@tesseract.js-data/eng": "^1.0.0",
     "@types/bcrypt": "^6.0.0",
     "bcrypt": "^6.0.0",
     "bullmq": "^6.4.2",
@@ -39,7 +43,9 @@
     "helmet": "^8.3.0",
     "ioredis": "^6.0.0",
     "multer": "^2.5.0",
-    "pg": "^8.23.1"
+    "pdfjs-dist": "^6.5.438",
+    "pg": "^8.23.1",
+    "tesseract.js": "^7.0.0"
   },
   "devDependencies": {
     "@types/connect-pg-simple": "^7.0.3",

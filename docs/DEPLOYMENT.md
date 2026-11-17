@@ -13,7 +13,7 @@ flowchart LR
 ```
 
 - The browser only ever talks to the Vercel domain (session cookie is first-party) — except for file bytes, which go **directly to/from R2 with short-lived signed URLs** (uploads up to 10 MB never pass through Vercel's ~4.5 MB proxy limit).
-- On Render's free plan there are no background workers, so the API runs the worker in-process (`RUN_WORKER_IN_API=true`).
+- On Render's free plan there are no background workers, so the API runs the worker in-process (the default; `RUN_WORKER_IN_API=true` is also set explicitly in `render.yaml`).
 
 Do the steps in order — Vercel needs the Render URL, and Render/R2 need the Vercel URL.
 
@@ -117,7 +117,8 @@ Render's free plan has no shell, so run the seed from your machine against the *
 | `SESSION_SECRET` | yes | ≥ 32 random chars (Render generates it) |
 | `FRONTEND_URL` | yes | Vercel URL |
 | `TRUST_PROXY` | yes | `2` (Vercel → Render) |
-| `RUN_WORKER_IN_API` | free plan | `true`; `false` with a separate worker service |
+| `RUN_WORKER_IN_API` | no | Default `true` (worker runs inside the API); `false` only with a separate worker service |
+| `EXTRACTOR` | no | Leave unset: open-source OCR runs inside the worker (no API key; ~175 MB extra memory while reading, freed when idle — fits the 512 MB free instance). `mock` only for testing |
 | `ALLOW_SIGNUPS` | no | Self-service sign-up is open by default; set `false` to close `/signup` (existing users can still log in) |
 | `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | yes | R2 values; without `S3_BUCKET` the API uses local disk (dev only) |
 

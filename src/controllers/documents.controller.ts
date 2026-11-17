@@ -369,6 +369,7 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
 
 const EDITABLE_EXPENSE_FIELDS = [
   "supplierName",
+  "supplierTaxId",
   "documentNumber",
   "issueDate",
   "currencyCode",
@@ -477,6 +478,7 @@ export async function updateExpenseRecord(
 
     let data: {
       supplierName: string | null;
+      supplierTaxId: string | null;
       documentNumber: string | null;
       issueDate: Date | null;
       currencyCode: string | null;
@@ -488,6 +490,7 @@ export async function updateExpenseRecord(
     try {
       data = {
         supplierName: parseNullableText(input.supplierName, "Supplier", 255),
+        supplierTaxId: parseNullableText(input.supplierTaxId, "GSTIN / tax ID", 50)?.replace(/\s+/g, "").toUpperCase() ?? null,
         documentNumber: parseNullableText(input.documentNumber, "Document number", 100),
         issueDate: parseNullableDate(input.issueDate),
         currencyCode: parseNullableText(input.currencyCode, "Currency", 3)?.toUpperCase() ?? null,
@@ -549,10 +552,22 @@ export async function updateExpenseRecord(
       const changed = Object.keys(after).length > 0;
 
       // Return only the client-visible fields (never extractionPayload)
+      // A value the reviewer typed is no longer a machine guess: drop its
+      // extraction confidence so the "read with low confidence" warning clears
+      const scores = current.confidenceByField;
+      const confidenceUpdate =
+        scores && typeof scores === "object" && !Array.isArray(scores)
+          ? {
+              confidenceByField: Object.fromEntries(
+                Object.entries(scores as Record<string, number>).filter(([key]) => !(key in after)),
+              ),
+            }
+          : {};
+
       const updated = changed
         ? await tx.expenseRecord.update({
             where: { documentId: id },
-            data,
+            data: { ...data, ...confidenceUpdate },
             select: EXPENSE_DETAIL_SELECT,
           })
         : await tx.expenseRecord.findUniqueOrThrow({

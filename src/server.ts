@@ -7,10 +7,10 @@ const server = app.listen(PORT, () => {
   console.log(`Receiptry API running on port ${PORT}`);
 });
 
-// Optional: process extraction jobs inside the API process. For hosts where a
-// separate background worker costs extra (e.g. Render's free tier). With a
-// dedicated worker service (npm run start:worker), leave this unset.
-const runWorkerInApi = process.env.RUN_WORKER_IN_API === "true";
+// Process extraction jobs inside the API process by default, so `npm run dev`
+// alone is enough and Render's free tier (no background workers) works. With
+// a dedicated worker service (npm run start:worker), set RUN_WORKER_IN_API=false.
+const runWorkerInApi = process.env.RUN_WORKER_IN_API?.trim().toLowerCase() !== "false";
 const workerPromise = runWorkerInApi
   ? import("./workers/extraction-worker.ts").then(({ startExtractionWorker }) => startExtractionWorker())
   : null;
@@ -26,6 +26,8 @@ async function shutdown(signal: string) {
   if (workerPromise) {
     const worker = await workerPromise;
     await worker.close();
+    const { shutdownOcr } = await import("./extraction/ocr/ocr-engine.ts");
+    await shutdownOcr();
     const { redisConnection } = await import("./lib/redis.ts");
     await redisConnection.quit().catch(() => {});
   }

@@ -1,15 +1,22 @@
-// Contract every extraction provider implements (mock today; Google Document
-// AI, Textract, … later). The worker only talks to this interface.
-
+// Contract every extraction provider implements (open-source OCR by default,
+// the mock for tests/offline work; any other engine can plug in here). The
+// worker only talks to this interface.
+//
+// Every field may be null: a real document can be partly unreadable. Missing
+// fields are left for the reviewer, and approval stays blocked until the
+// required ones are filled in (see lib/validation.ts).
 export interface ExtractedExpense {
-  supplierName: string;
+  supplierName: string | null;
+  supplierTaxId: string | null; // e.g. Indian GSTIN
   documentNumber: string | null;
-  issueDate: string; // YYYY-MM-DD
-  currencyCode: string;
-  subtotalMinor: number;
-  taxMinor: number;
-  totalMinor: number;
+  issueDate: string | null; // YYYY-MM-DD
+  currencyCode: string | null;
+  subtotalMinor: number | null;
+  taxMinor: number | null;
+  totalMinor: number | null;
+  /** Internal details for debugging (engine, evidence lines). Never sent to the browser. */
   extractionPayload: Record<string, unknown>;
+  /** 0–1 per field; 0 means "not found". */
   confidenceByField: Record<string, number>;
 }
 
