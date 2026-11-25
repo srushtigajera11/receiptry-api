@@ -304,3 +304,100 @@ describe("parseInvoiceText", () => {
     assert.ok(result.currencyCode.confidence < 0.8);
   });
 });
+
+// Real OCR output of two supplier-bill photos (the logo, "SUPPLIER DETAILS"
+// heading, then the name with its address; subtotal and tax on one line)
+const SUPPLIER_BILL_PHOTO = `
+  EURO
+  SUPPLY CO.
+  SUPPLIER DETAILS
+  Euro Supply Co. GmbH, 150 Industrial Road,
+  Friedrichshain, 10243 Berlin, Germany.
+  Item Code                      Description
+  SUPPLIER INVOICE / BILL
+  INVOICE INFO
+  Invoice #:  = 2nd 112         Due Date: 07 Mar 2024
+  Date: 15 Mar                        PO #: P0-2024-8891
+  CUSTOMER DETAILS
+  Client: Siemens Healthineers AG, Siemensstrasse 1,
+  1. SRV-001 | IT Consulting Services (20 hrs)                20.00         €150.00         18%                  €3,540.00
+  Bank Details
+  Euro Supply Co. GmbH
+  SUBTOTAL: €14,012.50 | TOTAL TAX (VAT 18%): €2,522.25
+  TOTAL DUE (€ / EUR): €16,534.75.
+`;
+
+describe("titles and headings around the supplier", () => {
+  it("takes the name under a 'Supplier details' heading, without its address", () => {
+    const result = parse(SUPPLIER_BILL_PHOTO);
+    assert.equal(result.supplierName.value, "Euro Supply Co. GmbH");
+    assert.equal(result.supplierName.evidence, "Euro Supply Co. GmbH, 150 Industrial Road,");
+    const indian = parse(`
+      ALPHA
+      SUPPLY CO.
+      SUPPLIER DETAILS
+      Bharat Electronics Ltd., 789 Industrial Estate,
+      Okhla Phase Il, New Delhi, Delhi 110020 |
+    `);
+    assert.equal(indian.supplierName.value, "Bharat Electronics Ltd.");
+  });
+
+  it("reads 'Supplier name:' and keeps commas that are part of the name", () => {
+    assert.equal(parse("Supplier Name: Harbour View Cafe, Kochi 682001").supplierName.value, "Harbour View Cafe");
+    assert.equal(parse("Sold by: Sharma, Patel & Sons Traders").supplierName.value, "Sharma, Patel & Sons Traders");
+  });
+
+  it("skips a title line above the name", () => {
+    const result = parse(`
+      ORDER SUMMARY
+      HARBOUR KITCHEN
+      Table 4   Guest 2
+      Total   Rs. 940.00
+    `);
+    assert.equal(result.supplierName.value, "HARBOUR KITCHEN");
+    assert.ok(result.supplierName.confidence >= 0.8);
+  });
+
+  it("never takes an item row as the supplier", () => {
+    const result = parse(`
+      TAX INVOICE
+      Invoice No: INV-0099
+      Description   Qty   Amount
+      Consulting services   5   Rs. 6,000.00
+      Total: Rs. 7,080.00
+    `);
+    assert.equal(result.supplierName.value, null);
+  });
+});
+
+describe("OCR layouts and slips", () => {
+  it("splits two labelled amounts printed on one line", () => {
+    const result = parse(SUPPLIER_BILL_PHOTO, 0.9);
+    assert.equal(result.subtotalMinor.value, 1_401_250);
+    assert.equal(result.taxMinor.value, 252_225);
+    assert.equal(result.totalMinor.value, 1_653_475);
+    // They add up, so they're verified despite the photo
+    assert.ok(result.totalMinor.confidence >= 0.9);
+    assert.equal(result.taxMinor.evidence, "TOTAL TAX (VAT 18%): €2,522.25");
+  });
+
+  it("drops a rupee sign misread as a leading 2 when that makes the totals add up", () => {
+    const result = parse(`
+      SUBTOTAL: 11,63,038.00 | TOTAL TAX (GST 18%): 22,09,346.84
+      TOTAL DUE (INR): 13,72,384.84
+    `);
+    assert.equal(result.taxMinor.value, 20_934_684);
+    assert.ok(result.taxMinor.confidence < 0.8); // repaired: still flagged
+    assert.ok(result.totalMinor.confidence >= 0.9);
+  });
+
+  it("prefers 'Date: 15 Mar' (year from the page) over a due date", () => {
+    const result = parse(SUPPLIER_BILL_PHOTO);
+    assert.equal(result.issueDate.value, "2024-03-15");
+    assert.ok(result.issueDate.confidence < 0.8);
+  });
+
+  it("keeps the whole code in 'Invoice INV-2026-1188'", () => {
+    assert.equal(parse("Invoice INV-2026-1188").documentNumber.value, "INV-2026-1188");
+  });
+});

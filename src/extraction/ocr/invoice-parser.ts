@@ -49,8 +49,9 @@ export function parseInvoiceText(textLines: TextLine[], options: { today?: Date 
     .map((line, index) => ({
       index,
       text: line.text,
-      // Three or more spaces = a column break (rebuilt by the PDF reader / OCR)
-      cells: line.text.split(/\s{3,}/).map((cell) => cell.trim()).filter(Boolean),
+      // Three or more spaces = a column break (rebuilt by the PDF reader / OCR);
+      // " | " separates two values printed on one line ("Subtotal: 100 | Tax: 18")
+      cells: line.text.split(/\s{3,}|\s+\|\s+/).map((cell) => cell.trim()).filter(Boolean),
       lower: line.text.toLowerCase(),
       confidence: line.confidence,
       box: line.box ?? null,
@@ -119,7 +120,7 @@ function round(value: number) {
 // and GSTIN belong to the customer, not the supplier.
 function findCustomerBlock(lines: Line[]): Set<number> {
   const customer = new Set<number>();
-  const label = /\b(bill(?:ed)?\s*to|ship(?:ped)?\s*to|deliver(?:y|ed)?\s*to|customer|buyer|consignee|sold\s*to|recipient)\b/i;
+  const label = /\b(bill(?:ed)?\s*to|ship(?:ped)?\s*to|deliver(?:y|ed)?\s*to|customer|buyer|consignee|sold\s*to|recipient|client)\b/i;
   for (const line of lines) {
     const cellIndex = line.cells.findIndex((cell) => label.test(cell));
     if (cellIndex === -1) continue;
@@ -175,71 +176,129 @@ const TAX_COMPONENT = /\b(cgst|sgst|igst|utgst|cess)\b/;
 const GENERIC_TAX = /\b(gst|vat|tax|taxes|service\s*tax|sales\s*tax|mwst|ust|umsatzsteuer|mehrwertsteuer|dph|tva|iva|btw|moms|mva|alv|igv|ppn)\b/;
 const NOT_A_TAX = /\bgstin\b|\bgst\s*(no|number|reg)|\btax\s*(invoice|id|no|number|registration)\b|\btaxable\b|\bincl(usive|\.)?\s*(of\s*)?(all\s*)?tax/;
 
-// The value on a label line is its last amount (amounts are right-aligned).
-// A label alone on its line takes the amount from the next line.
-function amountFor(lines: Line[], line: Line): { value: number; line: Line } | null {
-  const own = parseAmounts(line.text);
-  if (own.length > 0) return { value: own.at(-1)!, line };
-  const next = lines[line.index + 1];
-  if (next && /^[^a-z]*$/i.test(next.text.replace(/rs\.?|inr/gi, ""))) {
+// A label and the amounts after it on the same line: "Total   Rs. 7,080.00" is
+// one group, "Subtotal: 100 | Tax: 18" is two (each label keeps its own amount).
+type Group = { line: Line; start: number; end: number; text: string; lower: string; last: boolean };
+
+const CURRENCY_WORDS = /\b(rs|inr|eur|usd|gbp|aed|sgd|chf)\b\.?/gi;
+
+function groupsOf(line: Line): Group[] {
+  const groups: Group[] = [];
+  line.cells.forEach((cell, index) => {
+    const hasWords = /\p{L}{2,}/u.test(cell.replace(CURRENCY_WORDS, ""));
+    const current = groups.at(-1);
+    if (current && !hasWords) {
+      current.end = index;
+      current.text += `   ${cell}`;
+    } else {
+      groups.push({ line, start: index, end: index, text: cell, lower: "", last: false });
+    }
+  });
+  if (groups.length === 0) groups.push({ line, start: 0, end: 0, text: line.text, lower: "", last: false });
+  for (const group of groups) group.lower = group.text.toLowerCase();
+  groups.at(-1)!.last = true;
+  return groups;
+}
+
+type FoundAmount = { value: number; line: Line; evidence: string; box: SourceBox | null };
+
+function groupBox(group: Group): SourceBox | null {
+  const { line, start, end } = group;
+  if (start === 0 && end === line.cells.length - 1) return line.box;
+  const boxes = line.cellBoxes?.slice(start, end + 1);
+  return (boxes && unionBox(boxes)) ?? line.box;
+}
+
+// The value of a label is the last amount in its group (amounts are
+// right-aligned). A label alone at the end of its line takes the amount from
+// the next line, if that line is just a money amount.
+function amountFor(lines: Line[], group: Group): FoundAmount | null {
+  const own = parseAmounts(group.text);
+  if (own.length > 0) return { value: own.at(-1)!, line: group.line, evidence: group.text.slice(0, 200), box: groupBox(group) };
+  if (!group.last) return null;
+  const next = lines[group.line.index + 1];
+  if (next && /^[^a-z]*$/i.test(next.text.replace(CURRENCY_WORDS, "")) && /[.,]\d{2}\b|[₹$€£]/.test(next.text)) {
     const values = parseAmounts(next.text);
-    if (values.length > 0) return { value: values.at(-1)!, line: next };
+    if (values.length > 0) return { value: values.at(-1)!, line: next, evidence: next.text.slice(0, 200), box: next.box };
   }
   return null;
 }
 
+function amountField(found: FoundAmount, parserConfidence: number, verified = false): ParsedField<number> {
+  const scaled = parserConfidence * found.line.confidence;
+  const confidence = verified ? Math.max(scaled, parserConfidence - 0.07) : scaled;
+  return { value: found.value, confidence: round(confidence), evidence: found.evidence, box: found.box };
+}
+
+// OCR often reads the rupee sign as a leading "2" or "7" (₹2,09,346 → 22,09,346).
+// When the totals don't add up, try dropping such a digit: if exactly one
+// combination makes subtotal + tax = total, that's what the page says.
+function repairLeadingDigit(subtotal: number, tax: number, total: number): [number, number, number] | null {
+  const options = (value: number) => {
+    const digits = String(value);
+    return /^[27]\d{4,}$/.test(digits) ? [value, Number(digits.slice(1))] : [value];
+  };
+  const matches: [number, number, number][] = [];
+  for (const s of options(subtotal))
+    for (const t of options(tax))
+      for (const g of options(total))
+        if ((s !== subtotal || t !== tax || g !== total) && Math.abs(s + t - g) <= 1) matches.push([s, t, g]);
+  return matches.length === 1 ? matches[0]! : null;
+}
+
 function findAmounts(lines: Line[]) {
+  const groups = lines.flatMap(groupsOf);
+  const key = (group: Group) => `${group.line.index}:${group.start}`;
+
   // --- Total: best label; ties go to the larger value (grand total ≥ any partial)
-  let total: { value: number; line: Line; score: number } | null = null;
-  for (const line of lines) {
-    if (NOT_A_TOTAL.test(line.lower) && !/\bgrand\s*total\b/.test(line.lower)) continue;
-    const label = TOTAL_LABELS.find(({ pattern }) => pattern.test(line.lower));
+  let total: (FoundAmount & { score: number; key: string }) | null = null;
+  for (const group of groups) {
+    if (NOT_A_TOTAL.test(group.lower) && !/\bgrand\s*total\b/.test(group.lower)) continue;
+    const label = TOTAL_LABELS.find(({ pattern }) => pattern.test(group.lower));
     if (!label) continue;
-    const found = amountFor(lines, line);
+    const found = amountFor(lines, group);
     if (!found || found.value <= 0) continue;
     if (!total || label.score > total.score || (label.score === total.score && found.value > total.value)) {
-      total = { ...found, score: label.score };
+      total = { ...found, score: label.score, key: key(group) };
     }
   }
 
   // --- Subtotal
-  let subtotal: { value: number; line: Line } | null = null;
-  for (const line of lines) {
-    if (!SUBTOTAL_LABELS.test(line.lower)) continue;
-    const found = amountFor(lines, line);
+  let subtotal: (FoundAmount & { key: string }) | null = null;
+  for (const group of groups) {
+    if (!SUBTOTAL_LABELS.test(group.lower)) continue;
+    const found = amountFor(lines, group);
     if (found) {
-      subtotal = found;
+      subtotal = { ...found, key: key(group) };
       break;
     }
   }
 
   // --- Tax: an explicit "Total tax" wins; else add CGST + SGST + IGST + cess; else generic "GST 18%" lines
-  let tax: { value: number; line: Line; derived: boolean; parts?: Line[] } | null = null;
-  const usedLines = new Set([total?.line.index, subtotal?.line.index]);
-  for (const line of lines) {
-    if (usedLines.has(line.index) || !TOTAL_TAX_LABELS.test(line.lower) || NOT_A_TAX.test(line.lower)) continue;
-    const found = amountFor(lines, line);
+  let tax: (FoundAmount & { parts?: FoundAmount[] }) | null = null;
+  const used = new Set([total?.key, subtotal?.key]);
+  for (const group of groups) {
+    if (used.has(key(group)) || !TOTAL_TAX_LABELS.test(group.lower) || NOT_A_TAX.test(group.lower)) continue;
+    const found = amountFor(lines, group);
     if (found) {
-      tax = { ...found, derived: false };
+      tax = found;
       break;
     }
   }
   if (!tax) {
     for (const matcher of [TAX_COMPONENT, GENERIC_TAX]) {
       let sum = 0;
-      let first: Line | null = null;
-      const parts: Line[] = [];
-      for (const line of lines) {
-        if (usedLines.has(line.index) || !matcher.test(line.lower) || NOT_A_TAX.test(line.lower)) continue;
-        if (TOTAL_LABELS.some(({ pattern }) => pattern.test(line.lower)) && !TOTAL_TAX_LABELS.test(line.lower)) continue;
-        const found = amountFor(lines, line);
+      const parts: FoundAmount[] = [];
+      for (const group of groups) {
+        if (used.has(key(group)) || !matcher.test(group.lower) || NOT_A_TAX.test(group.lower)) continue;
+        if (TOTAL_LABELS.some(({ pattern }) => pattern.test(group.lower)) && !TOTAL_TAX_LABELS.test(group.lower)) continue;
+        const found = amountFor(lines, group);
         if (!found) continue;
         sum += found.value;
-        first ??= found.line;
-        parts.push(found.line);
+        parts.push(found);
       }
-      if (first) {
-        tax = { value: sum, line: first, derived: false, parts };
+      if (parts.length > 0) {
+        tax = { ...parts[0]!, value: sum, parts };
         break;
       }
     }
@@ -248,26 +307,35 @@ function findAmounts(lines: Line[]) {
   // A tax added up from several lines (CGST + SGST) highlights all of them
   const withTaxParts = (parsed: ParsedField<number>): ParsedField<number> => {
     const parts = tax?.parts ?? [];
-    const boxes = parts.map((line) => line.box).filter((box): box is SourceBox => box !== null);
+    const boxes = parts.map((part) => part.box).filter((box): box is SourceBox => box !== null);
     if (parts.length < 2 || boxes.length !== parts.length || boxes.some((box) => box.page !== boxes[0]!.page)) return parsed;
-    return { ...parsed, evidence: parts.map((line) => line.text).join(" + ").slice(0, 200), box: unionBox(boxes) ?? parsed.box };
+    return { ...parsed, evidence: parts.map((part) => part.evidence).join(" + ").slice(0, 200), box: unionBox(boxes) ?? parsed.box };
   };
 
   // --- Reconcile: arithmetic is the strongest evidence we have
-  let totalField: ParsedField<number> = total ? field(total.value, total.score * 0.92, total.line) : NOT_FOUND;
-  let subtotalField: ParsedField<number> = subtotal ? field(subtotal.value, 0.85, subtotal.line) : NOT_FOUND;
-  let taxField: ParsedField<number> = tax ? field(tax.value, 0.8, tax.line) : NOT_FOUND;
+  let totalField: ParsedField<number> = total ? amountField(total, total.score * 0.92) : NOT_FOUND;
+  let subtotalField: ParsedField<number> = subtotal ? amountField(subtotal, 0.85) : NOT_FOUND;
+  let taxField: ParsedField<number> = tax ? amountField(tax, 0.8) : NOT_FOUND;
 
   if (total && subtotal && tax) {
-    if (Math.abs(subtotal.value + tax.value - total.value) <= 1) {
-      totalField = verifiedField(total.value, 0.99, total.line);
-      subtotalField = verifiedField(subtotal.value, 0.97, subtotal.line);
-      taxField = verifiedField(tax.value, 0.97, tax.line);
+    const addsUp = Math.abs(subtotal.value + tax.value - total.value) <= 1;
+    const repaired = addsUp ? null : repairLeadingDigit(subtotal.value, tax.value, total.value);
+    if (addsUp) {
+      totalField = amountField(total, 0.99, true);
+      subtotalField = amountField(subtotal, 0.97, true);
+      taxField = amountField(tax, 0.97, true);
+    } else if (repaired) {
+      // Adds up once a misread currency sign is dropped. The values that were
+      // read as printed count as verified; a repaired one stays flagged for a look.
+      const [s, t, g] = repaired;
+      totalField = g === total.value ? amountField(total, 0.97, true) : amountField({ ...total, value: g }, 0.7);
+      subtotalField = s === subtotal.value ? amountField(subtotal, 0.95, true) : amountField({ ...subtotal, value: s }, 0.7);
+      taxField = t === tax.value ? amountField(tax, 0.95, true) : amountField({ ...tax, value: t }, 0.7);
     } else {
       // Something was misread: keep the values, but flag all three
-      totalField = field(total.value, 0.6, total.line);
-      subtotalField = field(subtotal.value, 0.55, subtotal.line);
-      taxField = field(tax.value, 0.55, tax.line);
+      totalField = amountField(total, 0.6);
+      subtotalField = amountField(subtotal, 0.55);
+      taxField = amountField(tax, 0.55);
     }
   } else if (total && tax && !subtotal && tax.value < total.value) {
     subtotalField = { value: total.value - tax.value, confidence: round(0.7 * total.line.confidence), evidence: "Calculated: total − tax", box: null };
@@ -333,6 +401,8 @@ export function parseDates(text: string): { iso: string; ambiguous: boolean }[] 
 function findIssueDate(lines: Line[], today: Date): ParsedField<string> {
   const latestAllowed = new Date(today.getTime() + 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   let best: { iso: string; score: number; line: Line; cell: number } | null = null;
+  // Year printed elsewhere on the page, for a "Date: 15 Mar" whose year OCR lost
+  const pageYear = lines.flatMap((line) => parseDates(line.text))[0]?.iso.slice(0, 4);
 
   for (const line of lines) {
     for (const [cellIndex, cell] of line.cells.entries()) {
@@ -351,6 +421,21 @@ function findIssueDate(lines: Line[], today: Date): ParsedField<string> {
       }
     }
   }
+
+  // A labelled date with day and month only beats a due date: the year comes
+  // from the page, and the value stays flagged
+  if (pageYear && (!best || best.score < 0.6)) {
+    for (const line of lines) {
+      for (const [cellIndex, cell] of line.cells.entries()) {
+        const lower = cell.toLowerCase();
+        if (!/\bdate\b|\bdt\b/.test(lower) || /\b(due|delivery|order|expiry|exp|valid|supply|dispatch|po)\b/.test(lower)) continue;
+        const match = lower.match(/\b(\d{1,2})(?:st|nd|rd|th)?[\s\-\/.]*(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\.?(?![\s\-\/.,']*\d)/);
+        if (!match) continue;
+        const [date] = parseDates(`${match[1]} ${match[2]} ${pageYear}`);
+        if (date && date.iso <= latestAllowed) return field(date.iso, 0.65, line, cellIndex);
+      }
+    }
+  }
   return best ? field(best.iso, best.score, best.line, best.cell) : NOT_FOUND;
 }
 
@@ -366,6 +451,9 @@ function findDocumentNumber(lines: Line[]): ParsedField<string> {
   for (const line of lines) {
     for (const [cellIndex, cell] of line.cells.entries()) {
       if (/\bdate\b/i.test(cell) && !/\bno\b|#|number/i.test(cell)) continue;
+      // "Invoice INV-2026-1188": the whole code, not just the part after "INV-"
+      const coded = cell.match(/\b(?:tax\s+)?(?:invoice|bill|receipt)\s+([A-Z]{2,}[\-\/][A-Z0-9\-\/_.]*\d[A-Z0-9\-\/_.]*)/i);
+      if (coded && looksLikeId(coded[1]!)) return field(coded[1]!.replace(/[.,;:]+$/, ""), 0.9, line, cellIndex);
       const match = cell.match(labelled);
       if (match) {
         const kind = (match[1] ?? match[3] ?? "").toLowerCase();
@@ -476,27 +564,54 @@ function findCurrency(lines: Line[]): ParsedField<string> {
 const COMPANY_SUFFIX =
   /\b(pvt|private|ltd|limited|llp|inc|corp|corporation|co|company|traders?|enterprises?|industries|stores?|services|solutions|supplies|suppliers|systems|technologies|tech|mart|retail|restaurant|hotel|cafe|café|bakery|pharmacy|medicals?|agency|agencies|associates|distributors|exports?|imports?|motors|logistics|hosting|studio|labs?|foods?|kitchen|stationers?|hardware|tools|gmbh|ag|kg|ug|oy|bv|nv|spa|srl|plc|pty|bhd|sdn)\b\.?|\bs\.\s?r\.\s?o\.?|\ba\.\s?s\.|\bs\.\s?a\.|\bsp\.\s?z\s?o\.\s?o\.?/i;
 const NOT_A_NAME =
-  /\b(tax\s*invoice|invoice|receipt|bill|cash\s*memo|estimate|quotation|original|duplicate|triplicate|copy|gstin|gst|pan|cin|fssai|date|time|phone|ph|tel|mobile|mob|email|e-mail|website|www|http|page|description|qty|amount|total|thank|welcome|bill\s*to|ship\s*to|customer|buyer|address|state|code)\b|@/i;
+  /\b(tax\s*invoice|invoice|receipt|bill|cash\s*memo|estimate|quotation|original|duplicate|triplicate|copy|gstin|gst|pan|cin|fssai|date|time|phone|ph|tel|mobile|mob|email|e-mail|website|www|http|page|description|qty|amount|total|thank|welcome|bill\s*to|ship\s*to|customer|buyer|client|address|state|code|details|information|info|summary|statement|order|table|token|kot|cashier|server|guest|dine[\s-]*in|take[\s-]*away|payment|terms|bank|signature|authori[sz]ed)\b|@/i;
+/** Words after "Supplier" that make it a section heading ("Supplier details"), not a name. */
+const HEADING_WORD = /^(details?|information|info|name|address|particulars|company)\b\s*[:\-]?\s*/i;
+/** A table header row: the business name is above it, never below. */
+const TABLE_HEADER = /\b(description|qty|quantity|particulars|item|hsn|unit\s*price|rate)\b/i;
 const ADDRESS_HINT = /\b\d{6}\b|\b(road|rd|street|st|lane|nagar|marg|floor|building|bldg|plot|sector|near|opp|colony|block|phase|area|city|district|india)\b/i;
 
 function cleanName(text: string) {
-  return text.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}.)]+$/gu, "").replace(/\s{2,}/g, " ").slice(0, 255);
+  // "Bharat Electronics Ltd., 789 Industrial Estate," → the name before the address
+  const parts = text.split(",");
+  const addressAt = parts.findIndex((part, i) => i > 0 && (/^\s*\d/.test(part) || ADDRESS_HINT.test(part)));
+  const name = addressAt > 0 ? parts.slice(0, addressAt).join(",") : text;
+  return name.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}.)]+$/gu, "").replace(/\s{2,}/g, " ").slice(0, 255);
 }
 
 function findSupplier(lines: Line[], customerLines: Set<number>): ParsedField<string> {
-  // 1. Explicitly labelled ("Sold by: …", "Supplier: …")
+  // 1. Explicitly labelled ("Sold by: …", "Supplier name: …"), or a section
+  //    heading ("SUPPLIER DETAILS") with the name in the next column or line
   for (const line of lines) {
     for (const [cellIndex, cell] of line.cells.entries()) {
-      const match = cell.match(/^(sold\s*by|seller|supplier|vendor|billed\s*by|from)\s*[:\-]?\s*(.*)$/i);
+      const match = cell.match(/^(sold\s*by|seller|supplier|vendor|billed\s*by|from)\b\s*[:\-]?\s*(.*)$/i);
       if (!match) continue;
-      const value = cleanName(match[2] || line.cells[cellIndex + 1] || lines[line.index + 1]?.cells[0] || "");
-      if (/\p{L}{2,}/u.test(value) && !NOT_A_NAME.test(value)) return field(value, 0.88, line, match[2] ? cellIndex : undefined);
+      const inline = match[2]!.replace(HEADING_WORD, "").trim();
+      const candidates: { text: string; line: Line; cell: number }[] = [];
+      if (inline) candidates.push({ text: inline, line, cell: cellIndex });
+      else {
+        if (line.cells[cellIndex + 1]) candidates.push({ text: line.cells[cellIndex + 1]!, line, cell: cellIndex + 1 });
+        const next = lines[line.index + 1];
+        if (next) {
+          const column = next.cells[cellIndex] !== undefined ? cellIndex : 0;
+          candidates.push({ text: next.cells[column] ?? "", line: next, cell: column });
+        }
+      }
+      for (const candidate of candidates) {
+        const value = cleanName(candidate.text);
+        const looksLikeName = /\p{L}{2,}/u.test(value) && (!NOT_A_NAME.test(value) || COMPANY_SUFFIX.test(value)) && !TABLE_HEADER.test(value);
+        if (looksLikeName) return field(value, 0.88, candidate.line, candidate.cell);
+      }
     }
   }
 
-  // 2. The business name is normally one of the first lines of the page
+  // 2. The business name is normally one of the first lines of the page,
+  //    above the item table. Titles ("TAX INVOICE", "ORDER #12") are skipped,
+  //    so the first real name gets the "top of the page" bonus.
   let best: { value: string; score: number; line: Line } | null = null;
+  let firstCandidate = true;
   for (const line of lines.slice(0, 10)) {
+    if (line.cells.length > 1 && TABLE_HEADER.test(line.text)) break;
     if (customerLines.has(line.index)) continue;
     const cell = line.cells[0] ?? "";
     const value = cleanName(cell);
@@ -506,9 +621,13 @@ function findSupplier(lines: Line[], customerLines: Set<number>): ParsedField<st
     if (NOT_A_NAME.test(value) && !COMPANY_SUFFIX.test(value)) continue;
     if (ADDRESS_HINT.test(value) && !COMPANY_SUFFIX.test(value)) continue;
 
+    // An item row ("Consulting services   5   6,000.00") is not a name
+    if (line.cells.slice(1).some((other) => parseAmounts(other).length > 0)) continue;
+
     let score = 0.6 - line.index * 0.02;
     if (COMPANY_SUFFIX.test(value)) score = 0.86;
-    else if (line.index === 0 && (value === value.toUpperCase() || /^(\p{Lu}[\p{L}'&.]*\s?)+$/u.test(value))) score = 0.8;
+    else if (firstCandidate && (value === value.toUpperCase() || /^(\p{Lu}[\p{L}'&.]*\s?)+$/u.test(value))) score = 0.8;
+    firstCandidate = false;
     if (!best || score > best.score) best = { value, score, line };
   }
   return best ? field(best.value, best.score, best.line, 0) : NOT_FOUND;
