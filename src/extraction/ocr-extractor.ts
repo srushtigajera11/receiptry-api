@@ -45,6 +45,16 @@ export class OcrExtractor implements Extractor {
         durationMs: Date.now() - startedAt,
         // Which line each value came from: lets a developer see why a field was misread
         evidence: Object.fromEntries(keys.map((key) => [key, parsed[key].evidence])),
+        // Where on the page each value was read (fractions of the page): drives
+        // the click-a-field-to-see-its-source highlight on the review screen
+        regions: Object.fromEntries(
+          keys.flatMap((key) => {
+            const box = parsed[key].box;
+            if (!box || parsed[key].value === null) return [];
+            const r = (n: number) => Math.round(n * 10_000) / 10_000;
+            return [[key, { page: box.page, x: r(box.x), y: r(box.y), w: r(box.w), h: r(box.h) }]];
+          }),
+        ),
       },
     };
   }

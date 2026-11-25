@@ -8,6 +8,8 @@ import { requestProcessing } from "../services/processing.ts";
 import { registerDocument } from "../services/uploads.ts";
 import { validateExpense, type ValidationIssue } from "../lib/validation.ts";
 import { buildDocumentWhere, FilterError, parseDocumentFilters, type DocumentFilters } from "../lib/document-filters.ts";
+import { renderPdfPage } from "../extraction/ocr/read-document.ts";
+import { findSupplierHistory, unusualTaxRate } from "../services/supplier-memory.ts";
 
 const DOCUMENT_STATUSES = Object.values(DocumentStatus);
 
@@ -264,6 +266,39 @@ export async function getDocumentFile(req:Request,res:Response,next:NextFunction
     }
 }
 
+// GET /api/documents/:id/pages/:page — one page of a PDF as a PNG, for the
+// review screen's source highlights. Same org check as /file; rendered on
+// demand (a simple invoice page takes ~100–200 ms) and cached briefly.
+export async function getDocumentPage(req: Request, res: Response, next: NextFunction) {
+    try {
+        const id = String(req.params.id);
+        const pageNumber = Number(req.params.page);
+        const notFound = () => res.status(404).json({ error: { code: "PAGE_NOT_FOUND", message: "Page not found." } });
+        if (!UUID_PATTERN.test(id) || !Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > 50) return notFound();
+
+        const document = await prisma.document.findFirst({
+            where: { id, organizationId: req.organizationId! },
+            select: { storageKey: true, contentType: true },
+        });
+        if (!document || document.contentType !== "application/pdf") return notFound();
+
+        const object = await storage.read(document.storageKey);
+        if (!object) {
+            return res.status(404).json({ error: { code: "FILE_NOT_FOUND", message: "The original file for this document is not available." } });
+        }
+        const chunks: Buffer[] = [];
+        for await (const chunk of object.stream) chunks.push(chunk as Buffer);
+
+        const png = await renderPdfPage(Buffer.concat(chunks), pageNumber).catch(() => null);
+        if (!png) return notFound();
+
+        res.set({ "Content-Type": "image/png", "Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff" });
+        res.send(png);
+    } catch (error) {
+        next(error);
+    }
+}
+
 // GET /api/documents/:id — everything the detail page needs: metadata,
 // processing info, the extracted record, validation issues and possible
 // duplicates. Org-scoped like every other document route.
@@ -291,12 +326,15 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
                 storageKey: true,
                 sha256: true,
                 uploadedBy: { select: { email: true } },
-                expense: { select: EXPENSE_DETAIL_SELECT },
+                expense: { select: { ...EXPENSE_DETAIL_SELECT, extractionPayload: true } },
             },
         });
         if (!document) return notFound();
 
-        const { storageKey, sha256, expense, ...meta } = document;
+        const { storageKey, sha256, expense: expenseWithPayload, ...meta } = document;
+        // The payload itself stays private; only the source regions are derived from it
+        const { extractionPayload, ...expenseFields } = expenseWithPayload ?? { extractionPayload: null };
+        const expense = expenseWithPayload ? (expenseFields as Omit<typeof expenseWithPayload, "extractionPayload">) : null;
 
         // Possible duplicates (§12): same file bytes, or same supplier + number + date + total.
         // Shown as warnings — the reviewer decides.
@@ -338,6 +376,18 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
             });
         }
 
+        // Supplier memory, live: compare this document's tax rate with the
+        // supplier's approved history (only while it's still being reviewed)
+        if (expense?.reviewStatus === "needs_review" && (expense.supplierTaxId || expense.supplierName)) {
+            const profile = await findSupplierHistory(
+                organizationId,
+                { supplierTaxId: expense.supplierTaxId, supplierName: expense.supplierName },
+                id,
+            ).catch(() => null);
+            const message = profile ? unusualTaxRate(profile, expense.subtotalMinor, expense.taxMinor) : null;
+            if (message) issues.push({ code: "UNUSUAL_TAX_RATE", severity: "warning", field: "taxMinor", message });
+        }
+
         // Audit trail for the timeline (oldest first). before/after hold only
         // workflow fields and edited values — never extraction payloads.
         const events = await prisma.auditEvent.findMany({
@@ -357,6 +407,8 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
         res.json({
             document: { ...meta, fileAvailable: await storage.exists(storageKey) },
             expense,
+            source: expense ? sourceRegions(extractionPayload, expense.confidenceByField) : null,
+            memory: expense ? memorySummary(extractionPayload, expense.confidenceByField) : null,
             issues,
             duplicates,
             events,
@@ -366,6 +418,62 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
     }
 }
 
+
+// Where each extracted value was read on the original (fractions of the page),
+// for the review screen's click-to-source highlight. Only fields that are still
+// the machine's reading: once a reviewer edits a value it's removed from
+// confidenceByField, and its old location no longer applies.
+type SourceRegion = { page: number; x: number; y: number; w: number; h: number; text: string | null };
+
+function sourceRegions(payload: unknown, confidenceByField: unknown) {
+    const p = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    const scores = confidenceByField && typeof confidenceByField === "object" ? (confidenceByField as Record<string, unknown>) : {};
+    const rawRegions = p.regions && typeof p.regions === "object" ? (p.regions as Record<string, unknown>) : {};
+    const evidence = p.evidence && typeof p.evidence === "object" ? (p.evidence as Record<string, unknown>) : {};
+    const fraction = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
+
+    const regions: Record<string, SourceRegion> = {};
+    for (const [field, value] of Object.entries(rawRegions)) {
+        const box = value as Record<string, unknown>;
+        if (typeof scores[field] !== "number" || !((scores[field] as number) > 0)) continue;
+        if (!Number.isInteger(box.page) || !fraction(box.x) || !fraction(box.y) || !fraction(box.w) || !fraction(box.h)) continue;
+        regions[field] = {
+            page: box.page as number,
+            x: box.x as number,
+            y: box.y as number,
+            w: box.w as number,
+            h: box.h as number,
+            text: typeof evidence[field] === "string" ? (evidence[field] as string).slice(0, 200) : null,
+        };
+    }
+    return {
+        kind: typeof p.source === "string" ? p.source : null, // pdf-text | pdf-ocr | image-ocr (null for the mock)
+        pages: typeof p.pages === "number" ? p.pages : 1,
+        regions,
+    };
+}
+
+// Which fields supplier memory filled at extraction, and from what. Like the
+// source regions, a field drops out once a reviewer edits it.
+function memorySummary(payload: unknown, confidenceByField: unknown) {
+    const p = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    const memory = p.memory && typeof p.memory === "object" ? (p.memory as Record<string, unknown>) : null;
+    if (!memory || typeof memory.supplier !== "string") return null;
+    const scores = confidenceByField && typeof confidenceByField === "object" ? (confidenceByField as Record<string, unknown>) : {};
+
+    const filled: Record<string, { read: string | null; reason: string }> = {};
+    for (const fill of Array.isArray(memory.filled) ? memory.filled : []) {
+        const f = fill as Record<string, unknown>;
+        if (typeof f.field !== "string" || typeof scores[f.field] !== "number") continue;
+        filled[f.field] = { read: typeof f.read === "string" ? f.read : null, reason: typeof f.reason === "string" ? f.reason : "" };
+    }
+    return {
+        supplier: memory.supplier,
+        matchedBy: memory.matchedBy === "gstin" ? "gstin" : "name",
+        invoiceCount: typeof memory.invoiceCount === "number" ? memory.invoiceCount : 0,
+        filled,
+    };
+}
 
 const EDITABLE_EXPENSE_FIELDS = [
   "supplierName",

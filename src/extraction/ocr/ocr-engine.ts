@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { createWorker, OEM, PSM, type Worker } from "tesseract.js";
 import { ExtractionError } from "../extraction.ts";
 import type { TextLine } from "./read-document.ts";
+import { unionBox, type SourceBox } from "./geometry.ts";
 
 const require = createRequire(import.meta.url);
 const englishModel = require("@tesseract.js-data/eng") as { langPath: string; gzip: boolean };
@@ -59,8 +60,11 @@ export async function shutdownOcr() {
   if (pending) await (await pending).terminate().catch(() => undefined);
 }
 
-/** OCRs one image (PNG/JPEG bytes) into lines with 0–1 confidence. */
-export async function recognizeImage(image: Buffer): Promise<TextLine[]> {
+/**
+ * OCRs one image (PNG/JPEG bytes) into lines with 0–1 confidence and the
+ * line's position as a fraction of the page (for highlighting on the preview).
+ */
+export async function recognizeImage(image: Buffer, size: { width: number; height: number; page: number }): Promise<TextLine[]> {
   const worker = await getWorker();
   let timeout: NodeJS.Timeout | undefined;
   try {
@@ -76,7 +80,29 @@ export async function recognizeImage(image: Buffer): Promise<TextLine[]> {
       for (const paragraph of block.paragraphs) {
         for (const line of paragraph.lines) {
           const text = line.text.replace(/\s+$/u, "");
-          if (text.trim()) lines.push({ text, confidence: Math.max(0, Math.min(1, line.confidence / 100)) });
+          if (!text.trim()) continue;
+          const toBox = ({ x0, y0, x1, y1 }: { x0: number; y0: number; x1: number; y1: number }): SourceBox => ({
+            page: size.page,
+            x: x0 / size.width,
+            y: y0 / size.height,
+            w: (x1 - x0) / size.width,
+            h: (y1 - y0) / size.height,
+          });
+          // Columns: the text splits at 3+ spaces; hand each column its words in order
+          const words = line.words.filter((word) => word.text.trim());
+          const columns = text.trim().split(/\s{3,}/);
+          const counts = columns.map((column) => column.split(/\s+/).filter(Boolean).length);
+          let cellBoxes: SourceBox[] | undefined;
+          if (counts.reduce((a, b) => a + b, 0) === words.length) {
+            let next = 0;
+            cellBoxes = counts.map((count) => unionBox(words.slice(next, (next += count)).map((word) => toBox(word.bbox)))!);
+          }
+          lines.push({
+            text,
+            confidence: Math.max(0, Math.min(1, line.confidence / 100)),
+            box: toBox(line.bbox),
+            ...(cellBoxes ? { cellBoxes } : {}),
+          });
         }
       }
     }

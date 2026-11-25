@@ -25,7 +25,8 @@ export type ValidationIssue = {
     | "FUTURE_DATE"
     | "LOW_CONFIDENCE"
     | "POSSIBLE_DUPLICATE"
-    | "INVALID_TAX_ID";
+    | "INVALID_TAX_ID"
+    | "UNUSUAL_TAX_RATE";
   /** "error" blocks approval; "warning" is a hint the reviewer should check. */
   severity: "error" | "warning";
   field?: keyof ExpenseFields;

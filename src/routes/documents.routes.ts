@@ -2,7 +2,7 @@ import  {Router} from 'express';
 import {requireAuth} from '../middleware/requireAuth.ts';
 import {uploadSingleFile} from '../middleware/upload.ts';
 import {completeUpload, createUploadSession} from "../controllers/uploads.controller.ts";
-import {getDocument, getDocumentFile, listDocuments, processDocument, uploadDocument , updateExpenseRecord,approveExpenseRecord,archiveDocument} from "../controllers/documents.controller.ts";
+import {getDocument, getDocumentFile, getDocumentPage, listDocuments, processDocument, uploadDocument , updateExpenseRecord,approveExpenseRecord,archiveDocument} from "../controllers/documents.controller.ts";
 
 const router = Router();
 
@@ -17,6 +17,7 @@ router.post("/:id/archive", requireAuth, archiveDocument);
 router.post("/",requireAuth,uploadSingleFile,uploadDocument);
 router.get("/:id",requireAuth,getDocument);
 router.get("/:id/file",requireAuth,getDocumentFile);
+router.get("/:id/pages/:page",requireAuth,getDocumentPage);
 router.post("/:id/process",requireAuth,processDocument);
 
 export default router;

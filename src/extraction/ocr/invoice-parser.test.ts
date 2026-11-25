@@ -157,6 +157,22 @@ describe("parseInvoiceText", () => {
     assert.ok(result.totalMinor.confidence >= 0.9);
   });
 
+  it("records where each value sits on the page, down to its column", () => {
+    const left = { page: 1, x: 0.08, y: 0.13, w: 0.3, h: 0.013 };
+    const right = { page: 1, x: 0.6, y: 0.13, w: 0.25, h: 0.013 };
+    const totalLine = { page: 1, x: 0.55, y: 0.31, w: 0.34, h: 0.016 };
+    const result = parseInvoiceText(
+      [
+        { text: "Signup Test Traders   Date: 14 Nov 2026", confidence: 1, box: { ...left, w: 0.77 }, cellBoxes: [left, right] },
+        { text: "Total   Rs. 12,390.00", confidence: 1, box: totalLine },
+      ],
+      { today: TODAY },
+    );
+    assert.deepEqual(result.issueDate.box, right); // only the "Date: …" column
+    assert.deepEqual(result.totalMinor.box, totalLine); // label + amount line
+    assert.equal(result.taxMinor.box, null); // not found → nothing to highlight
+  });
+
   it("keeps a labelled GSTIN that OCR garbled, flagged for review", () => {
     const result = parse(`
       GREENLEAF ORGANIC STORE

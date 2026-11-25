@@ -10,11 +10,13 @@
 // Pure functions only (no I/O), so every rule is unit-tested.
 
 import type { TextLine } from "./read-document.ts";
+import { unionBox, type SourceBox } from "./geometry.ts";
 import { isValidGstin } from "../../lib/gstin.ts";
 
 export { isValidGstin };
 
-export type ParsedField<T> = { value: T | null; confidence: number; evidence: string | null };
+/** box: where on the page the value was read (null when not found or calculated). */
+export type ParsedField<T> = { value: T | null; confidence: number; evidence: string | null; box: SourceBox | null };
 
 export type ParsedInvoice = {
   supplierName: ParsedField<string>;
@@ -27,9 +29,18 @@ export type ParsedInvoice = {
   totalMinor: ParsedField<number>;
 };
 
-type Line = { index: number; text: string; cells: string[]; lower: string; confidence: number };
+type Line = {
+  index: number;
+  text: string;
+  cells: string[];
+  lower: string;
+  confidence: number;
+  box: SourceBox | null;
+  /** Per-column boxes, aligned with `cells` (null when unknown). */
+  cellBoxes: SourceBox[] | null;
+};
 
-const NOT_FOUND = { value: null, confidence: 0, evidence: null };
+const NOT_FOUND = { value: null, confidence: 0, evidence: null, box: null };
 
 export function parseInvoiceText(textLines: TextLine[], options: { today?: Date } = {}): ParsedInvoice {
   const lines: Line[] = textLines
@@ -42,7 +53,11 @@ export function parseInvoiceText(textLines: TextLine[], options: { today?: Date 
       cells: line.text.split(/\s{3,}/).map((cell) => cell.trim()).filter(Boolean),
       lower: line.text.toLowerCase(),
       confidence: line.confidence,
-    }));
+      box: line.box ?? null,
+      cellBoxes: line.cellBoxes ?? null,
+    }))
+    // Column boxes are only usable when they match the parser's columns
+    .map((line) => ({ ...line, cellBoxes: line.cellBoxes?.length === line.cells.length ? line.cellBoxes : null }));
 
   const customerLines = findCustomerBlock(lines);
   const amounts = findAmounts(lines);
@@ -70,18 +85,29 @@ function normalize(text: string) {
     .trim();
 }
 
-function field<T>(value: T, parserConfidence: number, line: Line): ParsedField<T> {
-  return { value, confidence: round(parserConfidence * line.confidence), evidence: line.text.slice(0, 200) };
+// The box is the value's column when known (so "Date: 20 Nov" doesn't also
+// highlight "Bill to" sharing the line), else the whole line.
+function boxFor(line: Line, cell?: number): SourceBox | null {
+  return (cell !== undefined && line.cellBoxes?.[cell]) || line.box;
+}
+
+function evidenceFor(line: Line, cell?: number): string {
+  return ((cell !== undefined && line.cellBoxes && line.cells[cell]) || line.text).slice(0, 200);
+}
+
+function field<T>(value: T, parserConfidence: number, line: Line, cell?: number): ParsedField<T> {
+  return { value, confidence: round(parserConfidence * line.confidence), evidence: evidenceFor(line, cell), box: boxFor(line, cell) };
 }
 
 // For values confirmed by an independent check (GSTIN checksum, subtotal + tax
 // = total): a shaky OCR line can't have produced them by accident, so the
 // OCR score lowers them only a little.
-function verifiedField<T>(value: T, parserConfidence: number, line: Line): ParsedField<T> {
+function verifiedField<T>(value: T, parserConfidence: number, line: Line, cell?: number): ParsedField<T> {
   return {
     value,
     confidence: round(Math.max(parserConfidence * line.confidence, parserConfidence - 0.07)),
-    evidence: line.text.slice(0, 200),
+    evidence: evidenceFor(line, cell),
+    box: boxFor(line, cell),
   };
 }
 
@@ -188,7 +214,7 @@ function findAmounts(lines: Line[]) {
   }
 
   // --- Tax: an explicit "Total tax" wins; else add CGST + SGST + IGST + cess; else generic "GST 18%" lines
-  let tax: { value: number; line: Line; derived: boolean } | null = null;
+  let tax: { value: number; line: Line; derived: boolean; parts?: Line[] } | null = null;
   const usedLines = new Set([total?.line.index, subtotal?.line.index]);
   for (const line of lines) {
     if (usedLines.has(line.index) || !TOTAL_TAX_LABELS.test(line.lower) || NOT_A_TAX.test(line.lower)) continue;
@@ -202,6 +228,7 @@ function findAmounts(lines: Line[]) {
     for (const matcher of [TAX_COMPONENT, GENERIC_TAX]) {
       let sum = 0;
       let first: Line | null = null;
+      const parts: Line[] = [];
       for (const line of lines) {
         if (usedLines.has(line.index) || !matcher.test(line.lower) || NOT_A_TAX.test(line.lower)) continue;
         if (TOTAL_LABELS.some(({ pattern }) => pattern.test(line.lower)) && !TOTAL_TAX_LABELS.test(line.lower)) continue;
@@ -209,13 +236,22 @@ function findAmounts(lines: Line[]) {
         if (!found) continue;
         sum += found.value;
         first ??= found.line;
+        parts.push(found.line);
       }
       if (first) {
-        tax = { value: sum, line: first, derived: false };
+        tax = { value: sum, line: first, derived: false, parts };
         break;
       }
     }
   }
+
+  // A tax added up from several lines (CGST + SGST) highlights all of them
+  const withTaxParts = (parsed: ParsedField<number>): ParsedField<number> => {
+    const parts = tax?.parts ?? [];
+    const boxes = parts.map((line) => line.box).filter((box): box is SourceBox => box !== null);
+    if (parts.length < 2 || boxes.length !== parts.length || boxes.some((box) => box.page !== boxes[0]!.page)) return parsed;
+    return { ...parsed, evidence: parts.map((line) => line.text).join(" + ").slice(0, 200), box: unionBox(boxes) ?? parsed.box };
+  };
 
   // --- Reconcile: arithmetic is the strongest evidence we have
   let totalField: ParsedField<number> = total ? field(total.value, total.score * 0.92, total.line) : NOT_FOUND;
@@ -234,11 +270,11 @@ function findAmounts(lines: Line[]) {
       taxField = field(tax.value, 0.55, tax.line);
     }
   } else if (total && tax && !subtotal && tax.value < total.value) {
-    subtotalField = { value: total.value - tax.value, confidence: round(0.7 * total.line.confidence), evidence: "Calculated: total − tax" };
+    subtotalField = { value: total.value - tax.value, confidence: round(0.7 * total.line.confidence), evidence: "Calculated: total − tax", box: null };
   } else if (total && subtotal && !tax && subtotal.value <= total.value) {
-    taxField = { value: total.value - subtotal.value, confidence: round(0.7 * total.line.confidence), evidence: "Calculated: total − subtotal" };
+    taxField = { value: total.value - subtotal.value, confidence: round(0.7 * total.line.confidence), evidence: "Calculated: total − subtotal", box: null };
   } else if (!total && subtotal && tax) {
-    totalField = { value: subtotal.value + tax.value, confidence: round(0.65 * subtotal.line.confidence), evidence: "Calculated: subtotal + tax" };
+    totalField = { value: subtotal.value + tax.value, confidence: round(0.65 * subtotal.line.confidence), evidence: "Calculated: subtotal + tax", box: null };
   }
 
   // --- No total label at all (small shop receipts): the largest amount is a weak guess
@@ -255,7 +291,7 @@ function findAmounts(lines: Line[]) {
     if (largest) totalField = field(largest.value, 0.45, largest.line);
   }
 
-  return { totalMinor: totalField, subtotalMinor: subtotalField, taxMinor: taxField };
+  return { totalMinor: totalField, subtotalMinor: subtotalField, taxMinor: taxField.value === null ? taxField : withTaxParts(taxField) };
 }
 
 // ---------------------------------------------------------------------------
@@ -296,10 +332,10 @@ export function parseDates(text: string): { iso: string; ambiguous: boolean }[] 
 
 function findIssueDate(lines: Line[], today: Date): ParsedField<string> {
   const latestAllowed = new Date(today.getTime() + 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  let best: { iso: string; score: number; line: Line } | null = null;
+  let best: { iso: string; score: number; line: Line; cell: number } | null = null;
 
   for (const line of lines) {
-    for (const cell of line.cells) {
+    for (const [cellIndex, cell] of line.cells.entries()) {
       const dates = parseDates(cell);
       if (dates.length === 0) continue;
       const lower = cell.toLowerCase();
@@ -311,11 +347,11 @@ function findIssueDate(lines: Line[], today: Date): ParsedField<string> {
       for (const date of dates) {
         if (date.iso > latestAllowed) continue;
         const adjusted = date.ambiguous ? score - 0.05 : score;
-        if (!best || adjusted > best.score) best = { iso: date.iso, score: adjusted, line };
+        if (!best || adjusted > best.score) best = { iso: date.iso, score: adjusted, line, cell: cellIndex };
       }
     }
   }
-  return best ? field(best.iso, best.score, best.line) : NOT_FOUND;
+  return best ? field(best.iso, best.score, best.line, best.cell) : NOT_FOUND;
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +372,7 @@ function findDocumentNumber(lines: Line[]): ParsedField<string> {
         const value = (match[2] ?? match[4] ?? "").replace(/[.,;:]+$/, "");
         if (looksLikeId(value)) {
           const score = /^(order|txn|transaction)$/.test(kind) ? 0.6 : 0.92;
-          return field(value, score, line);
+          return field(value, score, line, cellIndex);
         }
       }
       // Label alone ("Invoice No.") with the value in the next cell or line
@@ -366,7 +402,9 @@ function findGstin(lines: Line[], customerLines: Set<number>): ParsedField<strin
         .map((char, i) => ([0, 1, 7, 8, 9, 10].includes(i) && char === "O" ? "0" : char))
         .join("");
       const valid = isValidGstin(fixed);
-      const result = valid ? verifiedField(fixed, 0.97, line) : field(fixed, 0.6, line);
+      const cell = line.cells.findIndex((c) => c.toUpperCase().replace(/[\s-]/g, "").includes(raw.replace(/[\s-]/g, "")));
+      const cellIndex = cell === -1 ? undefined : cell;
+      const result = valid ? verifiedField(fixed, 0.97, line, cellIndex) : field(fixed, 0.6, line, cellIndex);
       if (!customerLines.has(line.index)) {
         if (valid) return result;
         fallback ??= result;
@@ -426,9 +464,9 @@ function findCurrency(lines: Line[]): ParsedField<string> {
     }
     if (firstLine && (!best || count > best.count)) best = { code, count, line: firstLine };
   }
-  if (best) return { value: best.code, confidence: best.count >= 2 ? 0.95 : 0.85, evidence: best.line.text.slice(0, 200) };
+  if (best) return { value: best.code, confidence: best.count >= 2 ? 0.95 : 0.85, evidence: best.line.text.slice(0, 200), box: best.line.box };
   // Nothing printed (common on receipts, and OCR often misses ₹): assume INR, flag it
-  return { value: "INR", confidence: 0.6, evidence: "No currency printed; assumed INR" };
+  return { value: "INR", confidence: 0.6, evidence: "No currency printed; assumed INR", box: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -452,7 +490,7 @@ function findSupplier(lines: Line[], customerLines: Set<number>): ParsedField<st
       const match = cell.match(/^(sold\s*by|seller|supplier|vendor|billed\s*by|from)\s*[:\-]?\s*(.*)$/i);
       if (!match) continue;
       const value = cleanName(match[2] || line.cells[cellIndex + 1] || lines[line.index + 1]?.cells[0] || "");
-      if (/\p{L}{2,}/u.test(value) && !NOT_A_NAME.test(value)) return field(value, 0.88, line);
+      if (/\p{L}{2,}/u.test(value) && !NOT_A_NAME.test(value)) return field(value, 0.88, line, match[2] ? cellIndex : undefined);
     }
   }
 
@@ -473,5 +511,5 @@ function findSupplier(lines: Line[], customerLines: Set<number>): ParsedField<st
     else if (line.index === 0 && (value === value.toUpperCase() || /^(\p{Lu}[\p{L}'&.]*\s?)+$/u.test(value))) score = 0.8;
     if (!best || score > best.score) best = { value, score, line };
   }
-  return best ? field(best.value, best.score, best.line) : NOT_FOUND;
+  return best ? field(best.value, best.score, best.line, 0) : NOT_FOUND;
 }

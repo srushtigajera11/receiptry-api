@@ -17,6 +17,7 @@ import { redisConnection } from "../lib/redis.ts";
 import { storage } from "../storage/index.ts";
 import { extractor, extractorName, ExtractionError } from "../extraction/index.ts";
 import { EXTRACTION_QUEUE_NAME, type ExtractionJobData } from "../queues/extraction.queue.ts";
+import { findSupplierHistory, MEMORY_CONFIDENCE, planFills, type MemoryFill } from "../services/supplier-memory.ts";
 
 async function processExtraction(job: Job<ExtractionJobData>) {
   const { documentId, organizationId } = job.data;
@@ -49,6 +50,28 @@ async function processExtraction(job: Job<ExtractionJobData>) {
       contentType: document.contentType,
       originalFilename: document.originalFilename,
     });
+
+    // Supplier memory: correct/fill fields from this organization's approved
+    // invoices from the same supplier. Best effort: never fails the job.
+    let memory: { supplier: string; matchedBy: string; invoiceCount: number; filled: MemoryFill[] } | null = null;
+    try {
+      const profile = await findSupplierHistory(
+        organizationId,
+        { supplierTaxId: extracted.supplierTaxId, supplierName: extracted.supplierName },
+        documentId,
+      );
+      if (profile) {
+        const filled = planFills(extracted, extracted.confidenceByField, profile);
+        for (const fill of filled) {
+          extracted[fill.field] = fill.value;
+          extracted.confidenceByField[fill.field] = Math.max(extracted.confidenceByField[fill.field] ?? 0, MEMORY_CONFIDENCE);
+        }
+        memory = { supplier: profile.name, matchedBy: profile.matchedBy, invoiceCount: profile.invoiceCount, filled };
+        extracted.extractionPayload.memory = memory;
+      }
+    } catch (error) {
+      console.warn(`⚠️  ${document.originalFilename}: supplier memory skipped (${error instanceof Error ? error.message : error})`);
+    }
 
     const saved = await prisma.$transaction(async (tx) => {
       // Claim the transition first; if another run already finished, stop here
@@ -93,6 +116,10 @@ async function processExtraction(job: Job<ExtractionJobData>) {
             fieldsFound: extracted.extractionPayload.fieldsFound ?? null,
             fieldsTotal: extracted.extractionPayload.fieldsTotal ?? null,
             averageConfidence: extracted.extractionPayload.averageLineConfidence ?? null,
+            // Recognised supplier and which fields its approved history filled
+            ...(memory
+              ? { memory: { supplier: memory.supplier, invoiceCount: memory.invoiceCount, filledFields: memory.filled.map((f) => f.field) } }
+              : {}),
           },
         },
       });

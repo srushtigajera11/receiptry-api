@@ -24,8 +24,10 @@ flowchart LR
 - **Auth & tenancy** — email/password (bcrypt), server-side sessions in Postgres, every query scoped to the user's organization; login rate limiting
 - **Uploads** — PDF/JPG/PNG ≤ 10 MB, type detected from the file bytes, SHA-256 duplicate warning, opaque storage keys; multipart (local) or **direct-to-R2 with signed URLs** (production)
 - **Extraction (open source, no paid API)** — digital PDFs are read from their text layer (pdf.js); photos and scanned PDFs go through **Tesseract OCR** (tesseract.js, WebAssembly, English model bundled). A rule-based parser then finds supplier, **GSTIN (checksum-verified)**, invoice number, date (day-first, month names), currency, subtotal, tax (CGST + SGST + IGST…) and total, gives every field a 0–1 confidence and the line it came from, and cross-checks subtotal + tax = total. Anything unsure is flagged for the reviewer
+- **Supplier memory (learns from corrections)** — a new document from a supplier seen before (matched by checksum-valid GSTIN, or a name within OCR-slip distance) is corrected from the organization's **approved** invoices: the approved spelling of the name, a missing/garbled GSTIN, a guessed currency. Every filled value is labelled "from history" with what the page actually said, and the review screen warns when the tax rate differs from the supplier's usual one. No extra table: the memory is the approved history itself
+- **Click-to-source** — every extracted value keeps where it was read on the page (pdf.js text positions / Tesseract word boxes, per column, EXIF-rotated photos handled). `GET /api/documents/:id` returns these `source.regions` (never the raw extraction payload), and `GET /api/documents/:id/pages/:n` renders a PDF page to PNG so the review screen can draw highlights over it
 - **Processing** — BullMQ queue + worker, pluggable `Extractor` (`EXTRACTOR=ocr` default, `mock` for offline work), retries with backoff, idempotent retry endpoint, crash recovery
-- **Review** — validation rules (missing fields, currency, negative amounts, subtotal + tax ≠ total, low confidence, invalid GSTIN checksum, duplicates), field editing with before/after audit
+- **Review** — validation rules (missing fields, currency, negative amounts, subtotal + tax ≠ total, low confidence, invalid GSTIN checksum, unusual tax rate for the supplier, duplicates), field editing with before/after audit
 - **Approval & archive** — server re-validation, transactional state changes, audit timeline
 - **Search & export** — filters (supplier/file/number, dates, amounts, status) shared by the list and a streamed **CSV export** with RFC 4180 escaping and formula-injection protection
 
@@ -83,6 +85,7 @@ All routes except `/api/health*` and `/api/auth/login|register|logout` require a
 | POST | `/api/documents` | Multipart upload (field `file`) |
 | POST | `/api/documents/uploads` · `/uploads/complete` | Direct-to-storage upload: signed PUT URL + ticket, then confirm |
 | GET | `/api/documents/:id` | Detail: metadata, expense, validation issues, duplicates, audit events |
+| GET | `/api/documents/:id/pages/:page` | One PDF page as PNG (for source highlights; org-scoped, cached 5 min) |
 | GET | `/api/documents/:id/file` | Original file (stream, or redirect to a signed URL) · `?download=1` |
 | POST | `/api/documents/:id/process` | Start / retry extraction (idempotent) |
 | PATCH | `/api/documents/:id/record` | Save edited fields (audited) |
