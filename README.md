@@ -17,7 +17,7 @@ flowchart LR
   W --> S
 ```
 
-**Document lifecycle:** `uploaded → processing → needs_review → approved → archived` (or `failed`, retryable). Every transition is a status-guarded database update and writes an audit event, so retries, double clicks and stalled jobs can't create duplicates.
+**Document lifecycle:** `uploaded → processing → needs_review → approved → archived` (or `failed`, retryable; `disputed` while waiting on the supplier). Every transition is a status-guarded database update and writes an audit event, so retries, double clicks and stalled jobs can't create duplicates.
 
 ## Features
 
@@ -29,6 +29,8 @@ flowchart LR
 - **Processing** — BullMQ queue + worker, pluggable `Extractor` (`EXTRACTOR=ocr` default, `mock` for offline work), retries with backoff, idempotent retry endpoint, crash recovery
 - **Review** — validation rules (missing fields, currency, negative amounts, subtotal + tax ≠ total, low confidence, invalid GSTIN checksum, unusual tax rate for the supplier, duplicates), field editing with before/after audit
 - **Approval & archive** — server re-validation, transactional state changes, audit timeline
+- **Exceptions, handled like real accounts payable** — a supplier's invoice is never edited to look right. A misread scan is corrected in review; a mistake *in the invoice* is **raised with the supplier**: Receiptry drafts the message from the detected problem (e.g. "subtotal ₹17,550 + tax ₹3,159 = ₹20,709, but the total shows ₹20,959"), the reviewer sends it from their own mail app, and the invoice waits as **Waiting on supplier**. It's resolved by linking the supplier's **revised invoice** (replaces it; the original is closed and never exported) or **credit note** (adjusts it; both kept, linked), by **accepting it as printed** with a reason, or by withdrawing. A total that doesn't add up can also be **approved with an exception** (reason required, stored, exported); missing fields still block. Every step is in the history and the export (`approval_note`, `document_role`, `related_document_id`)
+- **Undoing mistakes** — duplicates can be archived as a duplicate or marked "not a duplicate" (both documents); archive can be **restored**; an owner can **reopen** an approved invoice with a reason; only documents that never became financial records can be **deleted** (never approved — even if reopened since — and not part of a dispute)
 - **Search & export** — filters (supplier/file/number, dates, amounts, status) shared by the list and a streamed **CSV export** with RFC 4180 escaping and formula-injection protection
 
 ## Tech stack
@@ -89,7 +91,13 @@ All routes except `/api/health*` and `/api/auth/login|register|logout` require a
 | GET | `/api/documents/:id/file` | Original file (stream, or redirect to a signed URL) · `?download=1` |
 | POST | `/api/documents/:id/process` | Start / retry extraction (idempotent) |
 | PATCH | `/api/documents/:id/record` | Save edited fields (audited) |
-| POST | `/api/documents/:id/approve` · `/archive` | Approve (re-validated) / archive |
+| POST | `/api/documents/:id/approve` | Approve (re-validated); `{ exceptionReason }` approves a total mismatch as printed |
+| POST | `/api/documents/:id/archive` · `/restore` | Archive (`{ reason: "duplicate", duplicateOfDocumentId }` optional) / undo it |
+| POST | `/api/documents/:id/disputes` | Raise with the supplier `{ subject, message, supplierEmail? }` → `disputed` |
+| POST | `/api/documents/:id/disputes/resolve` | `{ resolution: revised_invoice \| credit_note \| accepted \| withdrawn, note?, correctionDocumentId? }` |
+| POST | `/api/documents/:id/duplicates/dismiss` | "Not a duplicate" `{ documentIds }` (both ways, audited) |
+| POST | `/api/documents/:id/reopen` | Owner only: approved → review `{ reason }` |
+| DELETE | `/api/documents/:id` | Permanent delete, only for documents that were never approved or disputed |
 | GET | `/api/exports/expenses.csv` | CSV of approved, non-archived expenses (same filters) |
 
 ## Project structure

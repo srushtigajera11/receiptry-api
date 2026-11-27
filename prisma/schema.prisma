@@ -11,6 +11,7 @@ model Organization {
   name      String               @db.VarChar(255)
   createdAt DateTime             @default(now()) @map("created_at")
   audits    AuditEvent[]
+  disputes  Dispute[]
   documents Document[]
   expenses  ExpenseRecord[]
   members   OrganizationMember[]
@@ -26,6 +27,8 @@ model User {
   auditEvents       AuditEvent[]
   uploadedDocuments Document[]
   approvedExpenses  ExpenseRecord[]      @relation("ApprovedBy")
+  raisedDisputes    Dispute[]            @relation("DisputeRaisedBy")
+  resolvedDisputes  Dispute[]            @relation("DisputeResolvedBy")
   memberships       OrganizationMember[]
 
   @@map("users")
@@ -54,12 +57,16 @@ model Document {
   status           DocumentStatus @default(uploaded)
   failureCode      String?        @map("failure_code") @db.VarChar(100)
   attemptCount     Int            @default(0) @map("attempt_count")
+  /// Documents a reviewer confirmed are NOT duplicates of this one (hides the warning)
+  notDuplicateOf   String[]       @default([]) @map("not_duplicate_of") @db.Uuid
   createdAt        DateTime       @default(now()) @map("created_at")
   updatedAt        DateTime       @updatedAt @map("updated_at")
   audits           AuditEvent[]
   organization     Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   uploadedBy       User           @relation(fields: [uploadedByUserId], references: [id])
   expense          ExpenseRecord?
+  disputes         Dispute[]      @relation("DisputedDocument")
+  corrections      Dispute[]      @relation("CorrectionDocument")
 
   @@index([organizationId, sha256], map: "idx_documents_org_hash")
   @@index([organizationId, status], map: "idx_documents_org_status")
@@ -83,6 +90,8 @@ model ExpenseRecord {
   reviewStatus      ReviewStatus @default(needs_review) @map("review_status")
   approvedByUserId  String?      @map("approved_by_user_id") @db.Uuid
   approvedAt        DateTime?    @map("approved_at")
+  /// Set when approved despite a validation error ("approve with exception"): why
+  approvalNote      String?      @map("approval_note") @db.VarChar(500)
   createdAt         DateTime     @default(now()) @map("created_at")
   updatedAt         DateTime     @updatedAt @map("updated_at")
   approvedBy        User?        @relation("ApprovedBy", fields: [approvedByUserId], references: [id])
@@ -109,6 +118,43 @@ model AuditEvent {
 
   @@index([documentId, createdAt], map: "idx_audits_doc_timeline")
   @@map("audit_events")
+}
+
+// =============================================================================
+// Dispute — a problem in the supplier's invoice, raised with the supplier
+// =============================================================================
+// A supplier's invoice is never edited to make it "right": the buyer raises
+// the problem, and the supplier answers with a credit note or revised invoice
+// (revised_invoice / credit_note), or the buyer accepts it as printed with a reason (accepted).
+// One row per dispute, so a document's whole dispute history is kept.
+
+model Dispute {
+  id                   String             @id @default(uuid()) @db.Uuid
+  organizationId       String             @map("organization_id") @db.Uuid
+  documentId           String             @map("document_id") @db.Uuid
+  raisedByUserId       String             @map("raised_by_user_id") @db.Uuid
+  /// Snapshot of the supplier at the time (the record can change later)
+  supplierName         String?            @map("supplier_name") @db.VarChar(255)
+  supplierEmail        String?            @map("supplier_email") @db.VarChar(320)
+  subject              String             @db.VarChar(255)
+  message              String             @db.Text
+  raisedAt             DateTime           @default(now()) @map("raised_at")
+  resolution           DisputeResolution?
+  resolutionNote       String?            @map("resolution_note") @db.VarChar(500)
+  resolvedByUserId     String?            @map("resolved_by_user_id") @db.Uuid
+  resolvedAt           DateTime?          @map("resolved_at")
+  /// The supplier's revised invoice or credit note
+  correctionDocumentId String?            @map("correction_document_id") @db.Uuid
+  organization         Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  document             Document           @relation("DisputedDocument", fields: [documentId], references: [id], onDelete: Cascade)
+  correctionDocument   Document?          @relation("CorrectionDocument", fields: [correctionDocumentId], references: [id], onDelete: Restrict)
+  raisedBy             User               @relation("DisputeRaisedBy", fields: [raisedByUserId], references: [id])
+  resolvedBy           User?              @relation("DisputeResolvedBy", fields: [resolvedByUserId], references: [id])
+
+  @@index([documentId, raisedAt], map: "idx_disputes_document")
+  @@index([organizationId, resolvedAt], map: "idx_disputes_org_open")
+  @@index([correctionDocumentId], map: "idx_disputes_correction")
+  @@map("disputes")
 }
 
 // =============================================================================
@@ -139,12 +185,25 @@ enum DocumentStatus {
   approved
   failed
   archived
+  disputed
 }
 
 enum ReviewStatus {
   needs_review
   approved
   archived
+  disputed
+}
+
+enum DisputeResolution {
+  /// The supplier sent a revised invoice: it replaces the original (closed)
+  revised_invoice
+  /// The supplier sent a credit note: it adjusts the original (both kept)
+  credit_note
+  /// Accepted as printed, with a reason
+  accepted
+  /// Raised by mistake
+  withdrawn
 }
 
 enum AuditEventType {
@@ -156,4 +215,9 @@ enum AuditEventType {
   archived
   retry_requested
   exported
+  dispute_raised
+  dispute_resolved
+  duplicate_dismissed
+  restored
+  reopened
 }

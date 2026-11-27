@@ -21,6 +21,11 @@ const COLUMNS = [
   "approved_at",
   "approved_by",
   "exported_at",
+  // Added with disputes (appended, so existing columns keep their positions):
+  // why an invoice was approved despite an error, and how documents relate
+  "approval_note",
+  "document_role", // invoice | revised_invoice | credit_note
+  "related_document_id", // the disputed invoice a revised invoice / credit note corrects
 ] as const;
 
 const BATCH_SIZE = 500;
@@ -104,8 +109,10 @@ export async function exportExpensesCsv(req: Request, res: Response, next: NextF
               totalMinor: true,
               approvedAt: true,
               approvedBy: { select: { email: true } },
+              approvalNote: true,
             },
           },
+          corrections: { select: { resolution: true, documentId: true }, take: 1 },
         },
       });
       if (batch.length === 0) break;
@@ -127,6 +134,9 @@ export async function exportExpensesCsv(req: Request, res: Response, next: NextF
           csvText(e.approvedAt ? e.approvedAt.toISOString() : null),
           csvText(e.approvedBy?.email ?? null),
           csvText(exportedAt.toISOString()),
+          csvText(e.approvalNote),
+          csvText(doc.corrections[0]?.resolution === "credit_note" ? "credit_note" : doc.corrections[0] ? "revised_invoice" : "invoice"),
+          csvText(doc.corrections[0]?.documentId ?? null),
         ]);
       }
       await write(chunk);

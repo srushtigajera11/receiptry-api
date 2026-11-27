@@ -1,6 +1,6 @@
 import type {Request,Response,NextFunction} from "express";
 import { randomUUID } from "node:crypto";
-import { AuditEventType, DocumentStatus, ReviewStatus, type Prisma } from "@prisma/client";
+import { AuditEventType, DocumentStatus, type Prisma } from "@prisma/client";
 import  prisma  from "../lib/prisma.ts";
 import { storage } from "../storage/index.ts";
 import { detectFileType, sanitizeFilename } from "../lib/file-type.ts";
@@ -10,6 +10,16 @@ import { validateExpense, type ValidationIssue } from "../lib/validation.ts";
 import { buildDocumentWhere, FilterError, parseDocumentFilters, type DocumentFilters } from "../lib/document-filters.ts";
 import { renderPdfPage } from "../extraction/ocr/read-document.ts";
 import { findSupplierHistory, unusualTaxRate } from "../services/supplier-memory.ts";
+import {
+    blockingErrors,
+    canApproveWithException,
+    deleteBlocker,
+    draftDisputeMessage,
+    hasSupplierProblem,
+    MAX_NOTE_LENGTH,
+    rememberedSupplierEmail,
+} from "../lib/disputes.ts";
+import { approveInTransaction, WorkflowError } from "./workflow.controller.ts";
 
 const DOCUMENT_STATUSES = Object.values(DocumentStatus);
 
@@ -29,6 +39,7 @@ const EXPENSE_DETAIL_SELECT = {
     reviewStatus: true,
     approvedAt: true,
     approvedBy: { select: { email: true } },
+    approvalNote: true,
     updatedAt: true,
 } satisfies Prisma.ExpenseRecordSelect;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -85,6 +96,8 @@ export async function listDocuments(req:Request,res:Response,next:NextFunction){
                             totalMinor: true,
                         },
                     },
+                    // Open dispute, for "waiting on supplier for 9 days"
+                    disputes: { where: { resolvedAt: null }, select: { raisedAt: true }, take: 1 },
                 },
             }),
             prisma.document.count({ where }),
@@ -101,7 +114,7 @@ export async function listDocuments(req:Request,res:Response,next:NextFunction){
         ) as Record<DocumentStatus, number>;
 
         res.json({
-            data :documents,
+            data: documents.map(({ disputes, ...doc }) => ({ ...doc, disputedSince: disputes[0]?.raisedAt ?? null })),
             pagination :{
                 page,
                 limit,
@@ -325,38 +338,85 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
                 updatedAt: true,
                 storageKey: true,
                 sha256: true,
+                notDuplicateOf: true,
                 uploadedBy: { select: { email: true } },
                 expense: { select: { ...EXPENSE_DETAIL_SELECT, extractionPayload: true } },
             },
         });
         if (!document) return notFound();
 
-        const { storageKey, sha256, expense: expenseWithPayload, ...meta } = document;
+        const { storageKey, sha256, notDuplicateOf, expense: expenseWithPayload, ...meta } = document;
         // The payload itself stays private; only the source regions are derived from it
         const { extractionPayload, ...expenseFields } = expenseWithPayload ?? { extractionPayload: null };
         const expense = expenseWithPayload ? (expenseFields as Omit<typeof expenseWithPayload, "extractionPayload">) : null;
 
-        // Possible duplicates (§12): same file bytes, or same supplier + number + date + total.
-        // Shown as warnings — the reviewer decides.
-        const sameFile = await prisma.document.findMany({
-            where: { organizationId, sha256, NOT: { id } },
-            select: { id: true, originalFilename: true, status: true },
-            take: 5,
-        });
-        const sameDetails = expense?.supplierName && expense.issueDate && expense.totalMinor !== null
-            ? await prisma.expenseRecord.findMany({
-                where: {
-                    organizationId,
-                    NOT: { documentId: id },
-                    supplierName: { equals: expense.supplierName, mode: "insensitive" },
-                    documentNumber: expense.documentNumber,
-                    issueDate: expense.issueDate,
-                    totalMinor: expense.totalMinor,
-                },
-                select: { document: { select: { id: true, originalFilename: true, status: true } } },
+        // Everything below depends only on the document, so it's read in
+        // parallel (each query is a network round trip to the database).
+        const reviewingRecord = expense?.reviewStatus === "needs_review";
+        const [sameFile, sameDetails, profile, events, disputes, correctionFor, earlierDisputes, fileAvailable] = await Promise.all([
+            // Possible duplicates (§12): same file bytes, or same supplier + number + date + total.
+            // Shown as warnings — the reviewer decides. Documents a reviewer marked
+            // "not a duplicate" are left out.
+            prisma.document.findMany({
+                where: { organizationId, sha256, NOT: { id: { in: [id, ...notDuplicateOf] } } },
+                select: { id: true, originalFilename: true, status: true },
                 take: 5,
-            })
-            : [];
+            }),
+            expense?.supplierName && expense.issueDate && expense.totalMinor !== null
+                ? prisma.expenseRecord.findMany({
+                    where: {
+                        organizationId,
+                        NOT: { documentId: { in: [id, ...notDuplicateOf] } },
+                        supplierName: { equals: expense.supplierName, mode: "insensitive" },
+                        documentNumber: expense.documentNumber,
+                        issueDate: expense.issueDate,
+                        totalMinor: expense.totalMinor,
+                    },
+                    select: { document: { select: { id: true, originalFilename: true, status: true } } },
+                    take: 5,
+                })
+                : Promise.resolve([]),
+            // Supplier memory, live: the supplier's approved history (only while in review)
+            reviewingRecord && (expense.supplierTaxId || expense.supplierName)
+                ? findSupplierHistory(organizationId, { supplierTaxId: expense.supplierTaxId, supplierName: expense.supplierName }, id).catch(() => null)
+                : Promise.resolve(null),
+            // Audit trail for the timeline (oldest first). before/after hold only
+            // workflow fields and edited values — never extraction payloads.
+            prisma.auditEvent.findMany({
+                where: { documentId: id, organizationId },
+                orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+                take: 200,
+                select: { id: true, eventType: true, before: true, after: true, createdAt: true, actor: { select: { email: true } } },
+            }),
+            // Disputes with the supplier (newest first)…
+            prisma.dispute.findMany({
+                where: { documentId: id, organizationId },
+                orderBy: { raisedAt: "desc" },
+                take: 10,
+                select: {
+                    id: true, subject: true, message: true, supplierEmail: true, raisedAt: true,
+                    resolution: true, resolutionNote: true, resolvedAt: true,
+                    raisedBy: { select: { email: true } },
+                    resolvedBy: { select: { email: true } },
+                    correctionDocument: { select: { id: true, originalFilename: true, status: true } },
+                },
+            }),
+            // …and disputes this document resolved as the supplier's correction
+            prisma.dispute.findMany({
+                where: { correctionDocumentId: id, organizationId },
+                select: { resolution: true, document: { select: { id: true, originalFilename: true, status: true } } },
+            }),
+            // Supplier emails used before, to pre-fill a new query
+            reviewingRecord
+                ? prisma.dispute.findMany({
+                    where: { organizationId, supplierEmail: { not: null } },
+                    orderBy: { raisedAt: "desc" },
+                    take: 200,
+                    select: { supplierName: true, supplierEmail: true },
+                })
+                : Promise.resolve([]),
+            storage.exists(storageKey),
+        ]);
 
         const duplicates = [
             ...sameFile.map((d) => ({ ...d, reason: "SAME_FILE" as const })),
@@ -375,42 +435,55 @@ export async function getDocument(req:Request,res:Response,next:NextFunction){
                     : `This may duplicate ${duplicates.length} other documents.`,
             });
         }
+        // Compare this document's tax rate with the supplier's usual one
+        const unusualRate = profile && expense ? unusualTaxRate(profile, expense.subtotalMinor, expense.taxMinor) : null;
+        if (unusualRate) issues.push({ code: "UNUSUAL_TAX_RATE", severity: "warning", field: "taxMinor", message: unusualRate });
 
-        // Supplier memory, live: compare this document's tax rate with the
-        // supplier's approved history (only while it's still being reviewed)
-        if (expense?.reviewStatus === "needs_review" && (expense.supplierTaxId || expense.supplierName)) {
-            const profile = await findSupplierHistory(
-                organizationId,
-                { supplierTaxId: expense.supplierTaxId, supplierName: expense.supplierName },
-                id,
-            ).catch(() => null);
-            const message = profile ? unusualTaxRate(profile, expense.subtotalMinor, expense.taxMinor) : null;
-            if (message) issues.push({ code: "UNUSUAL_TAX_RATE", severity: "warning", field: "taxMinor", message });
-        }
-
-        // Audit trail for the timeline (oldest first). before/after hold only
-        // workflow fields and edited values — never extraction payloads.
-        const events = await prisma.auditEvent.findMany({
-            where: { documentId: id, organizationId },
-            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-            take: 200,
-            select: {
-                id: true,
-                eventType: true,
-                before: true,
-                after: true,
-                createdAt: true,
-                actor: { select: { email: true } },
-            },
+        // What the reviewer may do now. The server decides, so the buttons
+        // and the rules can't drift apart.
+        const status = meta.status;
+        const replaced = disputes.some((d) => d.resolution === "revised_invoice");
+        const deleteBlockedReason = deleteBlocker({
+            status,
+            approvedAt: expense?.approvedAt ?? null,
+            everApproved: events.some((event) => event.eventType === "approved"),
+            disputeCount: disputes.length,
+            correctionCount: correctionFor.length,
         });
+        const reviewing = status === DocumentStatus.needs_review && expense?.reviewStatus === "needs_review";
+        const actions = {
+            approve: reviewing && blockingErrors(issues, { withException: false }).length === 0,
+            approveWithException: reviewing && canApproveWithException(issues),
+            raiseDispute: reviewing,
+            suggestDispute: reviewing && hasSupplierProblem(issues),
+            resolveDispute: status === DocumentStatus.disputed,
+            archive: !([DocumentStatus.archived, DocumentStatus.processing, DocumentStatus.disputed] as DocumentStatus[]).includes(status),
+            restore: status === DocumentStatus.archived && !replaced,
+            reopen: status === DocumentStatus.approved && req.user!.role === "owner",
+            reopenBlockedReason: status === DocumentStatus.approved && req.user!.role !== "owner" ? "Only an owner can reopen an approved invoice." : null,
+            delete: deleteBlockedReason === null,
+            deleteBlockedReason,
+        };
+
+        // A ready-made message for the supplier, from the problems found
+        const disputeDraft = actions.raiseDispute && expense
+            ? {
+                ...draftDisputeMessage({ ...expense, organizationName: req.user!.organizationName }, issues),
+                supplierEmail: rememberedSupplierEmail(expense.supplierName, earlierDisputes),
+            }
+            : null;
 
         res.json({
-            document: { ...meta, fileAvailable: await storage.exists(storageKey) },
+            document: { ...meta, fileAvailable },
             expense,
             source: expense ? sourceRegions(extractionPayload, expense.confidenceByField) : null,
             memory: expense ? memorySummary(extractionPayload, expense.confidenceByField) : null,
             issues,
             duplicates,
+            disputes,
+            correctionFor: correctionFor.map((c) => ({ ...c.document, resolution: c.resolution })),
+            actions,
+            disputeDraft,
             events,
         });
     } catch (error) {
@@ -723,228 +796,33 @@ export async function updateExpenseRecord(
   }
 }
 
-export async function approveExpenseRecord(req:Request ,res:Response,next:NextFunction){
+// POST /api/documents/:id/approve { exceptionReason? }
+// With exceptionReason, an invoice whose only errors are overridable (the
+// supplier's total doesn't add up) is approved as printed, and the reason is
+// stored and audited. Missing fields still block.
+export async function approveExpenseRecord(req: Request, res: Response, next: NextFunction) {
   const id = String(req.params.id);
   const organizationId = req.organizationId!;
-  const actorUserId = req.user!.id;
-
-  if(!UUID_PATTERN.test(id)){
-    return res.status(404).json({
-      error :{
-        code: "DOCUMENT_NOT_FOUND",
-        message:"Document not found.",
-      },
-    });
-   
-  }
-  try{
-    const result = await prisma.$transaction(async (tx)=>{
-      const document = await tx.document.findFirst({
-        where : {id,organizationId},
-        select:{
-          id:true,
-          status:true,
-          expense:true,
-        },
-      });
-       if(!document || !document.expense){
-      return {kind : "NOT_FOUND" as const};
-    }
-    const expense = document.expense;
-    if(
-      document.status !== DocumentStatus.needs_review ||
-      expense.reviewStatus !== "needs_review"
-    ){
-      return {kind : "LOCKED" as const};
-    }
-    const issues = validateExpense(expense);
-    const errors = issues.filter(
-      (issue)=> issue.severity === "error",
-    );
-    if(errors.length > 0){
-      return{
-        kind : "VALIDATION_FAILED" as const,
-        issues,
-      };
-    }
-    const approvedAt = new Date();
-
-    const expenseUpdate = await tx.expenseRecord.updateMany({
-      where:{
-        documentId : id,
-        organizationId,
-        reviewStatus : "needs_review",
-      },
-      data : {
-        reviewStatus : "approved",
-        approvedByUserId : actorUserId,
-        approvedAt,
-      },
-    });
-    if(expenseUpdate.count !== 1){
-      throw new Error("APPROVAL_CONFLICT");
-    }
-
-    // Guard on the *current* status (needs_review). This used to check
-    // `status: approved`, which never matched → count 0 → APPROVAL_CONFLICT (409)
-    const documentUpdate = await tx.document.updateMany({
-      where : {
-        id,
-        organizationId,
-        status : DocumentStatus.needs_review,
-      },
-      data:{
-        status : DocumentStatus.approved,
-      },
-    });
-
-    if(documentUpdate.count !== 1){
-      throw new Error("APPROVAL_CONFLICT");
-    }
-    await tx.auditEvent.create({
-      data:{
-        organizationId,
-        documentId : id,
-        actorUserId,
-        eventType:AuditEventType.approved,
-        before:{
-          documentStatus : document.status,
-          reviewStatus : expense.reviewStatus,
-        },
-        after : {
-          documentStatus : DocumentStatus.approved,
-          reviewStatus : "approved",
-          approvedByUserId: actorUserId,
-          approvedAt: approvedAt.toISOString(),
-          },
-        },
-      });
-
-      const approvedExpense = await tx.expenseRecord.findUniqueOrThrow({
-        where: { documentId: id },
-        select: EXPENSE_DETAIL_SELECT,
-      });
-
-      return {
-        kind: "OK" as const,
-        expense: approvedExpense,
-      };
-    });
-
-    if (result.kind === "NOT_FOUND") {
-      return res.status(404).json({
-        error: {
-          code: "DOCUMENT_NOT_FOUND",
-          message: "Document not found.",
-        },
-      });
-    }
-
-    if (result.kind === "LOCKED") {
-      return res.status(409).json({
-        error: {
-          code: "EXPENSE_NOT_APPROVABLE",
-          message: "Only documents awaiting review can be approved.",
-        },
-      });
-    }
-
-    if (result.kind === "VALIDATION_FAILED") {
-      return res.status(422).json({
-        error: {
-          code: "EXPENSE_VALIDATION_FAILED",
-          message: "Fix all validation errors before approving this expense.",
-        },
-        issues: result.issues,
-      });
-    }
-
-    return res.json({
-      expense: result.expense,
-      status: DocumentStatus.approved,
-    });
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message === "APPROVAL_CONFLICT"
-    ) {
-      return res.status(409).json({
-        error: {
-          code: "APPROVAL_CONFLICT",
-          message: "This document changed during approval. Refresh and try again.",
-        },
-      });
-    }
-
-    next(error);
-  }
-}
-// POST /api/documents/:id/archive — takes a document out of the active
-// workflow without deleting anything (spec: "archive without deleting history").
-// Allowed from any status except `processing` (a job is running) and `archived`.
-export async function archiveDocument(req:Request,res:Response,next:NextFunction){
   try {
-    const id = String(req.params.id);
-    const organizationId = req.organizationId!;
-    const actorUserId = req.user!.id;
-
-    if (!UUID_PATTERN.test(id)) {
-      return res.status(404).json({ error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." } });
+    if (!UUID_PATTERN.test(id)) throw new WorkflowError(404, "DOCUMENT_NOT_FOUND", "Document not found.");
+    const raw = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>).exceptionReason : undefined;
+    if (raw !== undefined && raw !== null && typeof raw !== "string") {
+      throw new WorkflowError(400, "INVALID_BODY", "exceptionReason must be text.");
+    }
+    const exceptionNote = typeof raw === "string" && raw.trim() ? raw.trim() : null;
+    if (exceptionNote && exceptionNote.length > MAX_NOTE_LENGTH) {
+      throw new WorkflowError(400, "INVALID_BODY", `The reason must be at most ${MAX_NOTE_LENGTH} characters.`);
     }
 
-    const result = await prisma.$transaction(async (tx) => {
-      const document = await tx.document.findFirst({
-        where: { id, organizationId },
-        select: { status: true, expense: { select: { reviewStatus: true } } },
-      });
-      if (!document) return { kind: "NOT_FOUND" as const };
-      if (document.status === DocumentStatus.archived) return { kind: "ALREADY_ARCHIVED" as const };
-      if (document.status === DocumentStatus.processing) return { kind: "PROCESSING" as const };
-
-      // Guarded by the status we just read, so a concurrent change can't be overwritten
-      const updated = await tx.document.updateMany({
-        where: { id, organizationId, status: document.status },
-        data: { status: DocumentStatus.archived },
-      });
-      if (updated.count !== 1) return { kind: "CONFLICT" as const };
-
-      if (document.expense) {
-        await tx.expenseRecord.update({
-          where: { documentId: id },
-          data: { reviewStatus: ReviewStatus.archived },
-        });
-      }
-
-      await tx.auditEvent.create({
-        data: {
-          organizationId,
-          documentId: id,
-          actorUserId,
-          eventType: AuditEventType.archived,
-          before: { documentStatus: document.status, reviewStatus: document.expense?.reviewStatus ?? null },
-          after: { documentStatus: DocumentStatus.archived, reviewStatus: document.expense ? ReviewStatus.archived : null },
-        },
-      });
-      return { kind: "OK" as const };
+    const expense = await prisma.$transaction(async (tx) => {
+      await approveInTransaction(tx, { documentId: id, organizationId, actorUserId: req.user!.id, exceptionNote, from: DocumentStatus.needs_review });
+      return tx.expenseRecord.findUniqueOrThrow({ where: { documentId: id }, select: EXPENSE_DETAIL_SELECT });
     });
-
-    switch (result.kind) {
-      case "NOT_FOUND":
-        return res.status(404).json({ error: { code: "DOCUMENT_NOT_FOUND", message: "Document not found." } });
-      case "ALREADY_ARCHIVED":
-        return res.status(409).json({ error: { code: "ALREADY_ARCHIVED", message: "This document is already archived." } });
-      case "PROCESSING":
-        return res.status(409).json({
-          error: { code: "DOCUMENT_PROCESSING", message: "Wait for processing to finish before archiving this document." },
-        });
-      case "CONFLICT":
-        return res.status(409).json({
-          error: { code: "ARCHIVE_CONFLICT", message: "This document changed while archiving. Refresh and try again." },
-        });
-      default:
-        return res.json({ status: DocumentStatus.archived });
-    }
+    return res.json({ expense, status: DocumentStatus.approved });
   } catch (error) {
+    if (error instanceof WorkflowError) {
+      return res.status(error.status).json({ error: { code: error.code, message: error.message }, ...error.extra });
+    }
     next(error);
   }
 }
