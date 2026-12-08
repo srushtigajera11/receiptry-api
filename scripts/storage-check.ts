@@ -1,5 +1,5 @@
 // Verifies the configured storage end to end: npm run storage:check
-// With S3_* / R2 settings in .env it tests the real bucket, including the
+// With S3_* settings in .env it tests the real bucket, including the
 // signed upload and download URLs the browser will use. Cleans up after itself.
 
 import "../src/lib/load-env.ts";

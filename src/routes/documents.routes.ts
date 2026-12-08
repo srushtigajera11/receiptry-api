@@ -8,7 +8,7 @@ import {archiveDocument, deleteDocument, dismissDuplicates, raiseDispute, reopen
 const router = Router();
 
 router.get("/",requireAuth,listDocuments);
-// Direct-to-storage uploads (R2): signed PUT URL, then confirm. Declared before /:id routes.
+// Direct-to-storage uploads: signed PUT URL, then confirm. Declared before /:id routes.
 router.post("/uploads",requireAuth,createUploadSession);
 router.post("/uploads/complete",requireAuth,completeUpload);
 // requireAuth runs first so anonymous uploads are rejected before any bytes are parsed

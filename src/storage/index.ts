@@ -6,7 +6,7 @@ import type { StorageAdapter } from "./storage.ts";
 export type { StorageAdapter } from "./storage.ts";
 
 // The single storage instance the app uses:
-// - S3_BUCKET set   → S3-compatible object storage (Cloudflare R2 in production)
+// - S3_BUCKET set   → S3-compatible object storage (Neon Object Storage in production)
 // - otherwise       → local disk (development). UPLOAD_DIR is optional;
 //                     relative values are resolved from the receiptry-api folder.
 function createStorage(): StorageAdapter {

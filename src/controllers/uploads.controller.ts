@@ -7,9 +7,9 @@ import { createUploadTicket, verifyUploadTicket } from "../lib/upload-token.ts";
 import { registerDocument } from "../services/uploads.ts";
 import { MAX_UPLOAD_BYTES } from "../middleware/upload.ts";
 
-// Direct-to-storage uploads (production, Cloudflare R2):
+// Direct-to-storage uploads (production, object storage):
 //   1. POST /api/documents/uploads           → signed PUT URL + upload ticket
-//   2. browser PUTs the file straight to R2   (never through Vercel / the API)
+//   2. browser PUTs the file straight to storage   (never through Vercel / the API)
 //   3. POST /api/documents/uploads/complete  → API reads the object back, checks
 //      the real bytes, hashes it and creates the Document (same rules as multipart)
 // With local disk storage step 1 answers 501 and the frontend falls back to

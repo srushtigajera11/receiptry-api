@@ -237,7 +237,7 @@ export async function getDocumentFile(req:Request,res:Response,next:NextFunction
 
         const disposition = req.query.download === "1" ? "attachment" : "inline";
 
-        // Object storage (R2): redirect to a short-lived signed URL (spec §7) so
+        // Object storage: redirect to a short-lived signed URL (spec §7) so
         // the bytes go straight from storage to the browser, not through the
         // API and the Vercel proxy. Only issued after the org check above.
         if (storage.createDownloadUrl) {

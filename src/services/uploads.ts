@@ -6,7 +6,7 @@ import { requestProcessing } from "./processing.ts";
 
 // Creates the Document + "uploaded" audit event for a file that is already in
 // storage, then queues extraction. Shared by the multipart upload (local dev)
-// and the direct-to-storage upload (production, R2).
+// and the direct-to-storage upload (production).
 export async function registerDocument(params: {
   documentId: string;
   organizationId: string;

@@ -13,7 +13,7 @@ flowchart LR
   API -->|enqueue| Q[(Redis · Upstash<br/>BullMQ)]
   Q --> W[Extraction worker]
   W --> DB
-  API <--> S[(Object storage · R2<br/>or local disk)]
+  API <--> S[(Object storage · Neon<br/>or local disk)]
   W --> S
 ```
 
@@ -22,7 +22,7 @@ flowchart LR
 ## Features
 
 - **Auth & tenancy** — email/password (bcrypt), server-side sessions in Postgres, every query scoped to the user's organization; login rate limiting
-- **Uploads** — PDF/JPG/PNG ≤ 10 MB, type detected from the file bytes, SHA-256 duplicate warning, opaque storage keys; multipart (local) or **direct-to-R2 with signed URLs** (production)
+- **Uploads** — PDF/JPG/PNG ≤ 10 MB, type detected from the file bytes, SHA-256 duplicate warning, opaque storage keys; multipart (local) or **direct-to-storage with signed URLs** (production)
 - **Extraction (open source, no paid API)** — digital PDFs are read from their text layer (pdf.js); photos and scanned PDFs go through **Tesseract OCR** (tesseract.js, WebAssembly, English model bundled). A rule-based parser then finds supplier, **GSTIN (checksum-verified)**, invoice number, date (day-first, month names), currency, subtotal, tax (CGST + SGST + IGST…) and total, gives every field a 0–1 confidence and the line it came from, and cross-checks subtotal + tax = total. Anything unsure is flagged for the reviewer
 - **Supplier memory (learns from corrections)** — a new document from a supplier seen before (matched by checksum-valid GSTIN, or a name within OCR-slip distance) is corrected from the organization's **approved** invoices: the approved spelling of the name, a missing/garbled GSTIN, a guessed currency. Every filled value is labelled "from history" with what the page actually said, and the review screen warns when the tax rate differs from the supplier's usual one. No extra table: the memory is the approved history itself
 - **Click-to-source** — every extracted value keeps where it was read on the page (pdf.js text positions / Tesseract word boxes, per column, EXIF-rotated photos handled). `GET /api/documents/:id` returns these `source.regions` (never the raw extraction payload), and `GET /api/documents/:id/pages/:n` renders a PDF page to PNG so the review screen can draw highlights over it
@@ -35,7 +35,7 @@ flowchart LR
 
 ## Tech stack
 
-Node 24 · Express 5 · TypeScript (ESM, run natively by Node) · tesseract.js + pdf.js + @napi-rs/canvas (OCR) · node:test · Prisma 7 + `@prisma/adapter-pg` · PostgreSQL (Neon) · BullMQ + ioredis (Upstash) · AWS SDK v3 (Cloudflare R2) · multer · helmet · express-rate-limit
+Node 24 · Express 5 · TypeScript (ESM, run natively by Node) · tesseract.js + pdf.js + @napi-rs/canvas (OCR) · node:test · Prisma 7 + `@prisma/adapter-pg` · PostgreSQL (Neon) · BullMQ + ioredis (Upstash) · AWS SDK v3 (Neon Object Storage) · multer · helmet · express-rate-limit
 
 ## Getting started
 
@@ -111,7 +111,7 @@ src/
   services/            processing (idempotent enqueue), uploads (register document)
   workers/             extraction worker
   extraction/          Extractor interface, OcrExtractor (ocr/: document reader, Tesseract engine, invoice parser + tests), MockExtractor
-  storage/             StorageAdapter: local disk / S3-compatible (R2)
+  storage/             StorageAdapter: local disk / S3-compatible (Neon Object Storage)
   lib/                 prisma, redis, validation, document filters, CSV, file type, sample PDFs
 prisma/                schema, migrations, seed
 scripts/               storage-check, extract-check

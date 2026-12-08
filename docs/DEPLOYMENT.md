@@ -1,29 +1,29 @@
 # Deploying Receiptry
 
-**Target setup:** frontend on **Vercel**, API (+ extraction worker) on **Render**, database on **Neon**, queue on **Upstash Redis**, files on **Cloudflare R2**.
+**Target setup:** frontend on **Vercel**, API (+ extraction worker) on **Render**, database on **Neon**, queue on **Upstash Redis**, files on **Neon Object Storage**.
 
 ```mermaid
 flowchart LR
   B[Browser] -->|pages + /api/*| V[Vercel<br/>Next.js frontend]
   V -->|rewrite /api/* + session cookie| R[Render<br/>Express API + in-process worker]
-  B -->|signed PUT / GET URLs| S[(Cloudflare R2<br/>private bucket)]
+  B -->|signed PUT / GET URLs| S[(Neon Object Storage<br/>private bucket)]
   R --> N[(Neon Postgres)]
   R <-->|BullMQ| U[(Upstash Redis)]
   R -->|read / write files| S
 ```
 
-- The browser only ever talks to the Vercel domain (session cookie is first-party) — except for file bytes, which go **directly to/from R2 with short-lived signed URLs** (uploads up to 10 MB never pass through Vercel's ~4.5 MB proxy limit).
+- The browser only ever talks to the Vercel domain (session cookie is first-party) — except for file bytes, which go **directly to/from object storage with short-lived signed URLs** (uploads up to 10 MB never pass through Vercel's ~4.5 MB proxy limit).
 - On Render's free plan there are no background workers, so the API runs the worker in-process (the default; `RUN_WORKER_IN_API=true` is also set explicitly in `render.yaml`).
 
-Do the steps in order — Vercel needs the Render URL, and Render/R2 need the Vercel URL.
+Do the steps in order — Vercel needs the Render URL, and Render needs the Vercel URL.
 
 ---
 
 ## 1. Neon — production database
 
-Use a **separate database (or Neon branch) for production**, not the one you develop against: the dev database points at files on your local disk, which don't exist in R2.
+Use a **separate database (or Neon branch) for production**, not the one you develop against: the dev database points at files on your local disk, which don't exist in object storage.
 
-1. Neon console → your project → **Databases → New database**, e.g. `receiptry_prod` (or create a branch `production`).
+1. Neon console → your project → **Databases → New database**, e.g. `receiptry_prod` (or create a branch `production`, then create the bucket and credential in step 3 on that branch).
 2. **Connect** → copy both connection strings for that database:
    - **pooled** (host contains `-pooler`) → `DATABASE_URL`
    - **direct** (no `-pooler`) → `DATABASE_URL_UNPOOLED`
@@ -38,16 +38,40 @@ Migrations run automatically when the API starts (`npm run db:deploy` in the sta
 
 The worker is tuned for Upstash's free command quota (long-poll 30 s, stalled check 5 min ≈ 180k commands/month idle).
 
-## 3. Cloudflare R2 — file storage
+## 3. Neon Object Storage — file storage
 
-1. Cloudflare dashboard → **R2 → Create bucket**, e.g. `receiptry-uploads`. Keep it **private** (no public access, no custom domain needed).
-2. **R2 → Manage API tokens → Create API token**: permission **Object Read & Write**, scoped to this bucket. Copy:
-   - Access Key ID → `S3_ACCESS_KEY_ID`
-   - Secret Access Key → `S3_SECRET_ACCESS_KEY`
-   - S3 endpoint `https://<account-id>.r2.cloudflarestorage.com` → `S3_ENDPOINT`
-   - bucket name → `S3_BUCKET`, and `S3_REGION=auto`
-3. **Bucket → Settings → CORS policy**: paste [`r2-cors.json`](./r2-cors.json) with your Vercel URL (you can add it after step 5). Browsers need this to `PUT` files directly to R2.
-4. Check the credentials from your machine — put the five `S3_*` values in `receiptry-api/.env` temporarily and run:
+S3-compatible storage inside your Neon project: same account, free plan, no card. The project must be in a [supported region](https://neon.com/docs/storage/overview#limits) (Singapore, `ap-southeast-1`, is one).
+
+Buckets and credentials belong to a **branch**. Create both on the branch that holds your production database. Find the project ID and branch name in the Neon console.
+
+1. Log in with the Neon CLI (opens the browser):
+
+   ```bash
+   npx neon@latest login
+   ```
+
+2. Create a **private** bucket (the default). Use the CLI: a bucket it creates already has a CORS rule, so browsers can `PUT` files to it directly.
+
+   ```bash
+   npx neon@latest buckets create receiptry-uploads --project-id <project-id> --branch <branch>
+   ```
+
+3. Create a storage credential. The secret is printed in your terminal, so copy it straight into your env settings and never commit it.
+
+   ```bash
+   npx neon@latest credentials create --name receiptry-prod --scope storage:read --scope storage:write --project-id <project-id> --branch <branch>
+   ```
+
+   - `Token ID` (`nak_live_…`) → `S3_ACCESS_KEY_ID`
+   - `s3_secret_access_key` → `S3_SECRET_ACCESS_KEY`
+   - `api_token` is not used
+
+4. Get the endpoint: Neon console → select the same branch → **Connect → Storage** tab → **Parameters only**:
+   - `AWS_ENDPOINT_URL_S3` → `S3_ENDPOINT`
+   - `AWS_REGION` → `S3_REGION` (`ap-southeast-1` for Singapore; not `auto`)
+   - bucket name → `S3_BUCKET`
+
+5. Check from your machine — put the five `S3_*` values in `receiptry-api/.env` temporarily and run:
 
    ```bash
    npm run storage:check
@@ -70,7 +94,7 @@ The worker is tuned for Upstash's free command quota (long-poll 30 s, stalled ch
 Render's free plan has no shell, so run the seed from your machine against the **production** database and bucket:
 
 1. Temporarily set in `receiptry-api/.env`: the production `DATABASE_URL`, `DATABASE_URL_UNPOOLED` and the five `S3_*` values.
-2. `npm run db:seed` — creates the demo organization, `demo@receiptry.com` / `demo1234`, and 8 demo documents whose synthetic invoice PDFs are uploaded to R2. Safe to run again (it never deletes history).
+2. `npm run db:seed` — creates the demo organization, `demo@receiptry.com` / `demo1234`, and 8 demo documents whose synthetic invoice PDFs are uploaded to the bucket. Safe to run again (it never deletes history).
 3. Restore your development `.env`.
 
 > Change the demo password (or remove the demo user) if the deployment is publicly reachable.
@@ -85,13 +109,18 @@ Render's free plan has no shell, so run the seed from your machine against the *
 ## 7. Connect the pieces
 
 1. Render → service → Environment: set `FRONTEND_URL` to the Vercel URL → save (redeploys).
-2. R2 → bucket CORS: put the Vercel URL in `AllowedOrigins` (keep `http://localhost:3000` only if you also test direct uploads locally).
-3. If you add a custom domain on Vercel later, update both places again.
+2. Optional: the bucket's default CORS rule allows every origin. Access still needs a signed URL, but to allow only your app, put the Vercel URL in [`storage-cors.json`](./storage-cors.json) and apply it with the [AWS CLI](https://aws.amazon.com/cli/) (with the storage credential in `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` and `AWS_REGION` set):
+
+   ```bash
+   aws s3api put-bucket-cors --bucket receiptry-uploads --cors-configuration file://docs/storage-cors.json --endpoint-url <S3_ENDPOINT>
+   ```
+
+3. If you add a custom domain on Vercel later, update `FRONTEND_URL` (and the CORS rule, if you restricted it).
 
 ## 8. Smoke test
 
 1. Open the Vercel URL → redirected to `/login` → log in with the demo account.
-2. Dashboard lists the 8 demo documents; open one → the PDF preview loads (signed R2 URL).
+2. Dashboard lists the 8 demo documents; open one → the PDF preview loads (signed storage URL).
 3. Upload a PDF → *Processing* → *Needs review* within a few seconds (first request after idle can take ~1 min while Render wakes up).
 4. Edit a field → Save draft → Approve → Activity shows the edit and approval.
 5. Filter/search, then **Export CSV** → opens in a spreadsheet.
@@ -104,7 +133,7 @@ Render's free plan has no shell, so run the seed from your machine against the *
 | Render free | Sleeps after 15 min idle; the next request takes ~30–60 s. The in-process worker sleeps too — queued jobs run when it wakes. |
 | Neon free | Scales to zero after ~5 min idle; first query adds a short delay. |
 | Upstash free | 500k commands/month — the idle worker uses ~180k. |
-| R2 free | 10 GB storage, 1M writes, 10M reads per month; no egress fees. |
+| Neon Object Storage free | 5 GB per project; data transfer counts against the project's Neon allowance. |
 
 ## Environment variable reference (API)
 
@@ -120,6 +149,6 @@ Render's free plan has no shell, so run the seed from your machine against the *
 | `RUN_WORKER_IN_API` | no | Default `true` (worker runs inside the API); `false` only with a separate worker service |
 | `EXTRACTOR` | no | Leave unset: open-source OCR runs inside the worker (no API key; ~175 MB extra memory while reading, freed when idle — fits the 512 MB free instance). `mock` only for testing |
 | `ALLOW_SIGNUPS` | no | Self-service sign-up is open by default; set `false` to close `/signup` (existing users can still log in) |
-| `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | yes | R2 values; without `S3_BUCKET` the API uses local disk (dev only) |
+| `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | yes | Neon Object Storage values (step 3); without `S3_BUCKET` the API uses local disk (dev only) |
 
 Frontend: only `API_URL`.

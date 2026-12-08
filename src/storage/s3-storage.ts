@@ -12,8 +12,8 @@ import type { StorageAdapter } from "./storage.ts";
 
 export type S3StorageConfig = {
   bucket: string;
-  endpoint?: string | undefined; // R2: https://<account-id>.r2.cloudflarestorage.com
-  region: string; // R2: "auto"
+  endpoint?: string | undefined; // Neon: the branch's storage endpoint
+  region: string; // Neon: the project region, e.g. "ap-southeast-1"
   accessKeyId: string;
   secretAccessKey: string;
 };
@@ -31,8 +31,8 @@ function contentDisposition(disposition: "inline" | "attachment", filename: stri
   return `${disposition}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
-// Any S3-compatible object storage: Cloudflare R2 (used in production), AWS S3,
-// MinIO, Neon object storage… The bucket stays private; browsers only ever
+// Any S3-compatible object storage: Neon Object Storage (used in production), AWS S3,
+// MinIO, Cloudflare R2… The bucket stays private; browsers only ever
 // get short-lived signed URLs.
 export class S3StorageAdapter implements StorageAdapter {
   private readonly client: S3Client;
@@ -42,13 +42,13 @@ export class S3StorageAdapter implements StorageAdapter {
     this.bucket = config.bucket;
     this.client = new S3Client({
       region: config.region,
-      // Custom endpoints (R2, MinIO) → path-style URLs (https://host/bucket/key),
+      // Custom endpoints (Neon, MinIO) → path-style URLs (https://host/bucket/key),
       // the most compatible form; AWS S3 itself uses virtual-hosted style.
       ...(config.endpoint ? { endpoint: config.endpoint, forcePathStyle: true } : {}),
       credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
       // Newer AWS SDKs add CRC32 checksums by default. In a presigned PUT that
       // checksum is computed over an *empty* body (the file isn't known when
-      // signing), so the browser's real upload would fail; R2 and other
+      // signing), so the browser's real upload would fail; many
       // S3-compatible stores also don't support every checksum mode.
       requestChecksumCalculation: "WHEN_REQUIRED",
       responseChecksumValidation: "WHEN_REQUIRED",

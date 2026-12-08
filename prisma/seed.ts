@@ -252,7 +252,7 @@ async function main() {
   // starting events are only created for demo documents that have none yet.
 
   for (const doc of sampleDocuments) {
-    // Real file in storage (local disk or R2) so previews and retries work.
+    // Real file in storage (local disk or object storage) so previews and retries work.
     // Deterministic PDF → same bytes/hash on every run; only written once.
     const pdf = makeInvoicePdf(INVOICES[doc.id]!);
     const storageKey = `demo/${doc.id}.pdf`;

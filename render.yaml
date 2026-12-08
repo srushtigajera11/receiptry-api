@@ -35,9 +35,9 @@ services:
       - key: REDIS_URL
         sync: false # Upstash rediss:// URL
       - key: S3_ENDPOINT
-        sync: false # https://<account-id>.r2.cloudflarestorage.com
+        sync: false # Neon Object Storage endpoint of the production branch
       - key: S3_REGION
-        value: auto
+        value: ap-southeast-1 # region of the Neon project
       - key: S3_BUCKET
         sync: false
       - key: S3_ACCESS_KEY_ID
