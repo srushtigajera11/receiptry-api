@@ -1,132 +1,128 @@
-# Receiptry API
+# Receiptry — Invoice Review Workbench (API)
 
-Backend for **Receiptry — Invoice Review Workbench**: upload invoices and receipts, extract their fields in a background worker, review and correct them side by side with the original, approve them with a full audit trail, and export approved expenses as CSV.
+Upload invoices and receipts. Receiptry reads them with open-source OCR in a background worker, shows the extracted fields next to the original so a reviewer can check them, records every change and approval in an audit trail, and exports approved expenses as CSV. It is built for Indian invoices by default (INR, GST, GSTIN checks) but works with any currency.
 
-Frontend: [receiptry-front](https://github.com/srushtigajera11/receiptry-front) · Deployment: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+This repository is the **backend**: Express 5 + TypeScript + PostgreSQL + BullMQ.
+
+**Live demo:** https://YOUR-APP.vercel.app · **Frontend:** [receiptry-front](https://github.com/srushtigajera11/receiptry-front) · **Deployment guide:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+
+<!-- Add a screenshot of the review screen, then uncomment:
+![Receiptry review screen](docs/screenshot.png)
+-->
+
+---
+
+## What it does
+
+1. **Upload** a PDF, JPG or PNG (up to 10 MB). In production the browser uploads straight to object storage with a signed URL.
+2. **Extract**: a background worker reads the supplier, GSTIN, invoice number, date, currency, subtotal, tax and total. Each field gets a confidence score and a note of where on the page it was found.
+3. **Review**: the original document is shown next to an editable form. Validation flags missing fields, wrong totals, invalid GSTINs and likely duplicates. Clicking a field highlights where it came from on the page.
+4. **Approve or raise a dispute**: approval is checked again on the server and written to the audit trail. If the invoice itself is wrong, you raise it with the supplier instead of editing it.
+5. **Export** approved expenses as CSV, with the same filters as the list.
+
+## Highlights
+
+- **Open-source extraction, no paid API.** Digital PDFs are read from their text layer (pdf.js). Photos and scanned PDFs go through Tesseract OCR (tesseract.js, WebAssembly). A rule-based parser then finds the fields, verifies GSTIN checksums and checks that subtotal + tax = total. It runs in the same 512 MB free instance as the API.
+- **Safe under retries and double clicks.** Every status change is a status-guarded update inside a transaction, together with its audit event. Idempotency is enforced in Postgres rather than in the queue, so a retried job, a double-clicked button or a crashed worker can't create duplicates or skip a step.
+- **Learns from approved invoices.** For a supplier it has seen before (matched by GSTIN, or a near-identical name), Receiptry fills in missing or misread values from that supplier's approved invoices, labels each one "from history", and warns when the tax rate differs from that supplier's usual rate.
+- **Disputes handled like real accounts payable.** A supplier's invoice is never edited to make it pass. Receiptry drafts a message to the supplier about the specific problem (for example, a total that doesn't add up). The dispute is closed with a revised invoice, a credit note, acceptance with a reason, or withdrawal, and each step is kept in the history.
+- **Multi-tenant and secure.** Server-side sessions in Postgres, and every query scoped to the user's organization. File type is checked from the file's bytes, storage keys are opaque, the bucket is private and served only through short-lived signed URLs, and the CSV export is protected against formula injection.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  FE[Next.js frontend] -->|/api/* rewrite, session cookie| API[Express API]
+  B[Browser] -->|pages + /api/*| FE[Next.js · Vercel]
+  FE -->|/api rewrite, session cookie| API[Express API · Render]
+  B -->|signed PUT / GET| S[(Neon Object Storage)]
   API --> DB[(PostgreSQL · Neon)]
   API -->|enqueue| Q[(Redis · Upstash<br/>BullMQ)]
   Q --> W[Extraction worker]
   W --> DB
-  API <--> S[(Object storage · Neon<br/>or local disk)]
   W --> S
+  API --> S
 ```
 
-**Document lifecycle:** `uploaded → processing → needs_review → approved → archived` (or `failed`, retryable; `disputed` while waiting on the supplier). Every transition is a status-guarded database update and writes an audit event, so retries, double clicks and stalled jobs can't create duplicates.
-
-## Features
-
-- **Auth & tenancy** — email/password (bcrypt), server-side sessions in Postgres, every query scoped to the user's organization; login rate limiting
-- **Uploads** — PDF/JPG/PNG ≤ 10 MB, type detected from the file bytes, SHA-256 duplicate warning, opaque storage keys; multipart (local) or **direct-to-storage with signed URLs** (production)
-- **Extraction (open source, no paid API)** — digital PDFs are read from their text layer (pdf.js); photos and scanned PDFs go through **Tesseract OCR** (tesseract.js, WebAssembly, English model bundled). A rule-based parser then finds supplier, **GSTIN (checksum-verified)**, invoice number, date (day-first, month names), currency, subtotal, tax (CGST + SGST + IGST…) and total, gives every field a 0–1 confidence and the line it came from, and cross-checks subtotal + tax = total. Anything unsure is flagged for the reviewer
-- **Supplier memory (learns from corrections)** — a new document from a supplier seen before (matched by checksum-valid GSTIN, or a name within OCR-slip distance) is corrected from the organization's **approved** invoices: the approved spelling of the name, a missing/garbled GSTIN, a guessed currency. Every filled value is labelled "from history" with what the page actually said, and the review screen warns when the tax rate differs from the supplier's usual one. No extra table: the memory is the approved history itself
-- **Click-to-source** — every extracted value keeps where it was read on the page (pdf.js text positions / Tesseract word boxes, per column, EXIF-rotated photos handled). `GET /api/documents/:id` returns these `source.regions` (never the raw extraction payload), and `GET /api/documents/:id/pages/:n` renders a PDF page to PNG so the review screen can draw highlights over it
-- **Processing** — BullMQ queue + worker, pluggable `Extractor` (`EXTRACTOR=ocr` default, `mock` for offline work), retries with backoff, idempotent retry endpoint, crash recovery
-- **Review** — validation rules (missing fields, currency, negative amounts, subtotal + tax ≠ total, low confidence, invalid GSTIN checksum, unusual tax rate for the supplier, duplicates), field editing with before/after audit
-- **Approval & archive** — server re-validation, transactional state changes, audit timeline
-- **Exceptions, handled like real accounts payable** — a supplier's invoice is never edited to look right. A misread scan is corrected in review; a mistake *in the invoice* is **raised with the supplier**: Receiptry drafts the message from the detected problem (e.g. "subtotal ₹17,550 + tax ₹3,159 = ₹20,709, but the total shows ₹20,959"), the reviewer sends it from their own mail app, and the invoice waits as **Waiting on supplier**. It's resolved by linking the supplier's **revised invoice** (replaces it; the original is closed and never exported) or **credit note** (adjusts it; both kept, linked), by **accepting it as printed** with a reason, or by withdrawing. A total that doesn't add up can also be **approved with an exception** (reason required, stored, exported); missing fields still block. Every step is in the history and the export (`approval_note`, `document_role`, `related_document_id`)
-- **Undoing mistakes** — duplicates can be archived as a duplicate or marked "not a duplicate" (both documents); archive can be **restored**; an owner can **reopen** an approved invoice with a reason; only documents that never became financial records can be **deleted** (never approved — even if reopened since — and not part of a dispute)
-- **Search & export** — filters (supplier/file/number, dates, amounts, status) shared by the list and a streamed **CSV export** with RFC 4180 escaping and formula-injection protection
+**Document lifecycle:** `uploaded → processing → needs_review → approved → archived`, plus `failed` (can be retried) and `disputed` (waiting on the supplier).
 
 ## Tech stack
 
-Node 24 · Express 5 · TypeScript (ESM, run natively by Node) · tesseract.js + pdf.js + @napi-rs/canvas (OCR) · node:test · Prisma 7 + `@prisma/adapter-pg` · PostgreSQL (Neon) · BullMQ + ioredis (Upstash) · AWS SDK v3 (Neon Object Storage) · multer · helmet · express-rate-limit
+Node 24 · Express 5 · TypeScript (ESM, run directly by Node, no build step) · PostgreSQL (Neon) · Prisma 7 · BullMQ + ioredis (Upstash Redis) · tesseract.js + pdf.js + @napi-rs/canvas · AWS SDK v3 (S3-compatible storage) · helmet · express-rate-limit · node:test
 
-## Getting started
+## Run locally
 
-Requirements: Node ≥ 22.18 (24 recommended), a Postgres database (Neon), a Redis URL (Upstash).
+Requirements: Node ≥ 22.18 (24 recommended), a PostgreSQL database (e.g. Neon) and a Redis URL (e.g. Upstash).
 
 ```bash
 npm install
-cp .env.example .env          # fill in DATABASE_URL(_UNPOOLED), REDIS_URL, SESSION_SECRET
+cp .env.example .env          # fill in DATABASE_URL, DATABASE_URL_UNPOOLED, REDIS_URL, SESSION_SECRET
 npx prisma generate
 npm run db:deploy             # apply migrations
-npm run db:seed               # demo org, user and 8 documents with sample PDFs
+npm run db:seed               # demo organization, user and 8 documents with sample PDFs
+npm run dev                   # API + extraction worker on http://localhost:4000
 ```
 
-Start the API. It also runs the extraction worker, so one terminal is enough:
+Then start the [frontend](https://github.com/srushtigajera11/receiptry-front) and log in with `demo@receiptry.com` / `demo1234`. Without `S3_BUCKET`, files are stored in `./uploads`.
 
-```bash
-npm run dev            # API + extraction worker on http://localhost:4000 (reloads on change)
-```
-
-To run the worker as its own process instead, set `RUN_WORKER_IN_API=false` and start `npm run dev:worker` in a second terminal.
-
-Demo login: `demo@receiptry.com` / `demo1234`. Without `S3_BUCKET` files are stored in `./uploads`.
+To run the worker as a separate process, set `RUN_WORKER_IN_API=false` and run `npm run dev:worker` in a second terminal.
 
 ## Scripts
 
 | Script | What it does |
 |---|---|
-| `dev` / `dev:worker` | API / worker with auto-reload (tsx) |
+| `dev` / `dev:worker` | API / worker with auto-reload |
 | `start` / `start:worker` | Production: `node src/server.ts` / `node src/worker.ts` |
 | `build` | `prisma generate` |
 | `typecheck` | `tsc --noEmit` |
-| `test` | Unit + end-to-end extraction tests (`node --test`; parser rules, digital PDF, receipt photo, scanned PDF) |
-| `extract:check -- <file>` | Run the extractor on any PDF/JPG/PNG locally and print each field, its confidence and the line it came from |
-| `db:migrate` | Create + apply a migration (development) |
-| `db:deploy` | Apply pending migrations (production) |
+| `test` | Unit and end-to-end extraction tests (parser rules, digital PDF, receipt photo, scanned PDF) |
+| `extract:check -- <file>` | Run the extractor on any PDF/JPG/PNG and print each field, its confidence and the line it came from |
+| `db:migrate` / `db:deploy` | Create and apply a migration (development) / apply pending migrations (production) |
 | `db:seed` | Demo data (idempotent, never deletes history) |
-| `storage:check` | Verify the configured storage incl. signed URLs |
+| `storage:check` | Check the configured storage, including signed URLs |
 
 ## API
 
-All routes except `/api/health*` and `/api/auth/login|register|logout` require a session. Errors use `{ "error": { "code", "message" } }`.
+All routes except `/api/health*` and `/api/auth/login|register|logout` require a session. Errors are returned as `{ "error": { "code", "message" } }`.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health`, `/api/health/db` | Liveness / database check |
-| POST | `/api/auth/login` · `/logout` · GET `/me` | Session auth |
-| POST | `/api/auth/register` | Self-service sign-up: `{ organizationName, email, password }` → new organization + owner, logged in (201). 400 with `fields`, 409 `EMAIL_TAKEN`, 403 when `ALLOW_SIGNUPS=false`; 10 attempts / IP / hour |
-| GET | `/api/documents` | List with `page`, `limit`, `status`, `search`, `dateFrom`, `dateTo`, `minAmount`, `maxAmount`; returns `statusCounts` |
+| POST | `/api/auth/register` · `/login` · `/logout` · GET `/me` | Sign-up (new organization + owner) and session auth |
+| GET | `/api/documents` | List with `page`, `limit`, `status`, `search`, `dateFrom`, `dateTo`, `minAmount`, `maxAmount` |
 | POST | `/api/documents` | Multipart upload (field `file`) |
 | POST | `/api/documents/uploads` · `/uploads/complete` | Direct-to-storage upload: signed PUT URL + ticket, then confirm |
-| GET | `/api/documents/:id` | Detail: metadata, expense, validation issues, duplicates, audit events |
-| GET | `/api/documents/:id/pages/:page` | One PDF page as PNG (for source highlights; org-scoped, cached 5 min) |
+| GET | `/api/documents/:id` | Detail: expense, validation issues, duplicates, allowed actions, audit events |
+| GET | `/api/documents/:id/pages/:page` | One PDF page as PNG (for source highlights) |
 | GET | `/api/documents/:id/file` | Original file (stream, or redirect to a signed URL) · `?download=1` |
-| POST | `/api/documents/:id/process` | Start / retry extraction (idempotent) |
+| POST | `/api/documents/:id/process` | Start or retry extraction (idempotent) |
 | PATCH | `/api/documents/:id/record` | Save edited fields (audited) |
-| POST | `/api/documents/:id/approve` | Approve (re-validated); `{ exceptionReason }` approves a total mismatch as printed |
-| POST | `/api/documents/:id/archive` · `/restore` | Archive (`{ reason: "duplicate", duplicateOfDocumentId }` optional) / undo it |
-| POST | `/api/documents/:id/disputes` | Raise with the supplier `{ subject, message, supplierEmail? }` → `disputed` |
-| POST | `/api/documents/:id/disputes/resolve` | `{ resolution: revised_invoice \| credit_note \| accepted \| withdrawn, note?, correctionDocumentId? }` |
-| POST | `/api/documents/:id/duplicates/dismiss` | "Not a duplicate" `{ documentIds }` (both ways, audited) |
-| POST | `/api/documents/:id/reopen` | Owner only: approved → review `{ reason }` |
-| DELETE | `/api/documents/:id` | Permanent delete, only for documents that were never approved or disputed |
-| GET | `/api/exports/expenses.csv` | CSV of approved, non-archived expenses (same filters) |
+| POST | `/api/documents/:id/approve` | Approve (validated again); `{ exceptionReason }` approves a total mismatch as printed |
+| POST | `/api/documents/:id/archive` · `/restore` | Archive (optionally as a duplicate) / undo |
+| POST | `/api/documents/:id/disputes` · `/disputes/resolve` | Raise with the supplier / resolve (`revised_invoice`, `credit_note`, `accepted`, `withdrawn`) |
+| POST | `/api/documents/:id/duplicates/dismiss` | Mark as "not a duplicate" |
+| POST | `/api/documents/:id/reopen` | Owner only: approved → review, with a reason |
+| DELETE | `/api/documents/:id` | Delete; only allowed for documents never approved or disputed |
+| GET | `/api/exports/expenses.csv` | CSV of approved, non-archived expenses (same filters as the list) |
 
 ## Project structure
 
 ```
 src/
-  server.ts            HTTP server (+ optional in-process worker, graceful shutdown)
-  worker.ts            Worker process entry
-  app.ts               Express app: security headers, sessions, routes, errors
-  routes/ controllers/ HTTP layer
-  services/            processing (idempotent enqueue), uploads (register document)
-  workers/             extraction worker
-  extraction/          Extractor interface, OcrExtractor (ocr/: document reader, Tesseract engine, invoice parser + tests), MockExtractor
-  storage/             StorageAdapter: local disk / S3-compatible (Neon Object Storage)
-  lib/                 prisma, redis, validation, document filters, CSV, file type, sample PDFs
-prisma/                schema, migrations, seed
-scripts/               storage-check, extract-check
+  server.ts, worker.ts   Entry points (the API can also run the worker in-process)
+  app.ts                 Express app: security headers, sessions, routes, errors
+  routes/ controllers/   HTTP layer
+  services/              Shared logic: idempotent enqueue, upload registration, supplier memory
+  workers/               Extraction worker
+  extraction/            Extractor interface, OCR extractor (reader, Tesseract engine, parser), mock
+  storage/               StorageAdapter: local disk or S3-compatible
+  lib/                   Validation, filters, disputes, GSTIN, CSV, file type (+ tests)
+prisma/                  Schema, migrations, seed
+scripts/                 storage-check, extract-check
 ```
-
-## Security notes
-
-- Session cookie `HttpOnly`, `SameSite=Lax`, `Secure` in production (proxy-aware via `TRUST_PROXY`)
-- Login rate limit (10 failed attempts per email + IP per 15 min) and a global per-IP limit
-- File type from magic bytes; sanitized display names; opaque keys; private bucket with 5–10 min signed URLs
-- `extractionPayload` is never returned to clients; CSV cells starting with `= + - @` are neutralized
 
 ## Limitations
 
-- Extraction is rule-based OCR: very good on digital PDFs, good on clear photos/scans, weak on handwriting, crumpled or angled photos (those become low-confidence drafts to complete by hand). English text only. Any other engine (a local vision model, a cloud API) can implement the `Extractor` interface
-- OCR runs on the API server: ~1–3 s per photo, ~175 MB extra memory while active (measured), freed after 3 idle minutes — fits a 512 MB instance alongside the API
-- One organization per user in the UI; rate limiting is in-memory (single instance)
-- Amount filters assume 2-decimal currencies
+- Extraction is rule-based OCR: very accurate on digital PDFs, good on clear photos and scans, weak on handwriting and crumpled or angled photos (those become low-confidence drafts to finish by hand). English text only. Another engine can be added by implementing the `Extractor` interface.
+- OCR runs on the API server: about 1–3 s per photo and about 175 MB of extra memory while active.
+- On free hosting the API sleeps after 15 minutes idle, so the first request can take up to a minute.
+- Rate limiting is in memory (single instance), and amount filters assume currencies with 2 decimal places.
