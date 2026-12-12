@@ -149,6 +149,7 @@ Render's free plan has no shell, so run the seed from your machine against the *
 | `RUN_WORKER_IN_API` | no | Default `true` (worker runs inside the API); `false` only with a separate worker service |
 | `EXTRACTOR` | no | Leave unset: open-source OCR runs inside the worker (no API key; ~175 MB extra memory while reading, freed when idle — fits the 512 MB free instance). `mock` only for testing |
 | `ALLOW_SIGNUPS` | no | Self-service sign-up is open by default; set `false` to close `/signup` (existing users can still log in) |
+| `ALLOW_DEMO` | no | The one-click demo is open by default; set `false` to close it. Demo workspaces are deleted 24 hours after they're made |
 | `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | yes | Neon Object Storage values (step 3); without `S3_BUCKET` the API uses local disk (dev only) |
 
 Frontend: only `API_URL`.

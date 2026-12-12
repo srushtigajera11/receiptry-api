@@ -1,5 +1,5 @@
 {
-  "name": "api",
+  "name": "receiptry-api",
   "version": "1.0.0",
   "description": "Receiptry API — invoice review workbench backend (Express 5, Prisma 7, BullMQ)",
   "main": "src/server.ts",
@@ -21,7 +21,7 @@
     "storage:check": "node scripts/storage-check.ts"
   },
   "keywords": [],
-  "author": "",
+  "author": "Srushti Gajera",
   "license": "ISC",
   "type": "module",
   "dependencies": {
