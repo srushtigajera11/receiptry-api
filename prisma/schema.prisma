@@ -7,15 +7,18 @@ datasource db {
 }
 
 model Organization {
-  id        String               @id @default(uuid()) @db.Uuid
-  name      String               @db.VarChar(255)
-  createdAt DateTime             @default(now()) @map("created_at")
-  audits    AuditEvent[]
-  disputes  Dispute[]
-  documents Document[]
-  expenses  ExpenseRecord[]
-  members   OrganizationMember[]
+  id            String               @id @default(uuid()) @db.Uuid
+  name          String               @db.VarChar(255)
+  createdAt     DateTime             @default(now()) @map("created_at")
+  /// Set only on one-click demo workspaces: deleted (with all their data) after this time
+  demoExpiresAt DateTime?            @map("demo_expires_at")
+  audits        AuditEvent[]
+  disputes      Dispute[]
+  documents     Document[]
+  expenses      ExpenseRecord[]
+  members       OrganizationMember[]
 
+  @@index([demoExpiresAt], map: "idx_organizations_demo_expires")
   @@map("organizations")
 }
 

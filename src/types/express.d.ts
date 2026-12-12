@@ -7,6 +7,8 @@ export interface AuthUser {
   organizationId: string;
   organizationName: string;
   role: MemberRole;
+  /** ISO time a one-click demo workspace is deleted; null for real organizations. */
+  demoExpiresAt: string | null;
 }
 
 declare global {

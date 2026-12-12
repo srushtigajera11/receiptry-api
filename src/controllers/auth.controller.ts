@@ -1,6 +1,7 @@
 import type {Request,Response ,NextFunction} from 'express';
 import bcrypt from 'bcrypt';
 import prisma from '../lib/prisma.ts';
+import { createDemoWorkspace, deleteExpiredDemoWorkspaces } from '../services/demo-workspaces.ts';
 
 export async function login(req: Request, res: Response, next: NextFunction) {
     try{
@@ -151,6 +152,38 @@ export async function register(req: Request, res: Response, next: NextFunction) 
             email: created.user.email,
             organizationId: created.organization.id,
             organizationName: created.organization.name,
+            role: "owner",
+        });
+    } catch (error) {
+        next(error);
+    }
+}
+
+// -----------------------demo-----------------------
+// One click, no form: a private demo workspace with sample invoices, deleted
+// after 24 hours (services/demo-workspaces.ts). Set ALLOW_DEMO=false to close it.
+
+function demoEnabled() {
+    return process.env.ALLOW_DEMO?.trim().toLowerCase() !== "false";
+}
+
+export async function startDemo(req: Request, res: Response, next: NextFunction) {
+    try {
+        if (!demoEnabled()) {
+            return res.status(403).json({
+                error: { code: "DEMO_DISABLED", message: "The demo is switched off. Create an account instead." },
+            });
+        }
+
+        // Tidy up workspaces whose time is up; never let that block the visitor.
+        deleteExpiredDemoWorkspaces().catch((error) => console.error("Demo clean-up failed:", (error as Error).message));
+
+        const workspace = await createDemoWorkspace();
+        return startSession(req, res, next, 201, {
+            id: workspace.user.id,
+            email: workspace.user.email,
+            organizationId: workspace.organization.id,
+            organizationName: workspace.organization.name,
             role: "owner",
         });
     } catch (error) {

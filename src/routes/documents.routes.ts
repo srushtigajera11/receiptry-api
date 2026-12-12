@@ -2,7 +2,8 @@ import  {Router} from 'express';
 import {requireAuth} from '../middleware/requireAuth.ts';
 import {uploadSingleFile} from '../middleware/upload.ts';
 import {completeUpload, createUploadSession} from "../controllers/uploads.controller.ts";
-import {getDocument, getDocumentFile, getDocumentPage, listDocuments, processDocument, uploadDocument , updateExpenseRecord,approveExpenseRecord} from "../controllers/documents.controller.ts";
+import {getDocument, getDocumentFile, getDocumentPage, listDocuments, processDocument, uploadDocument} from "../controllers/documents.controller.ts";
+import {approveExpenseRecord, updateExpenseRecord} from "../controllers/expenses.controller.ts";
 import {archiveDocument, deleteDocument, dismissDuplicates, raiseDispute, reopenDocument, resolveDispute, restoreDocument} from "../controllers/workflow.controller.ts";
 
 const router = Router();

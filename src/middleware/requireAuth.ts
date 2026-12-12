@@ -24,7 +24,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       },
       select: {
         role: true,
-        organization: { select: { id: true, name: true } },
+        organization: { select: { id: true, name: true, demoExpiresAt: true } },
         user: { select: { id: true, email: true } },
       },
     });
@@ -48,6 +48,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       organizationId: membership.organization.id,
       organizationName: membership.organization.name,
       role: membership.role,
+      demoExpiresAt: membership.organization.demoExpiresAt?.toISOString() ?? null,
     };
     req.organizationId = membership.organization.id;
 

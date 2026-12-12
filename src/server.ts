@@ -15,6 +15,18 @@ const workerPromise = runWorkerInApi
   ? import("./workers/extraction-worker.ts").then(({ startExtractionWorker }) => startExtractionWorker())
   : null;
 
+// Delete expired one-click demo workspaces: once at start, then hourly.
+// /api/auth/demo also tidies up, so a sleeping free instance catches up on wake.
+function cleanUpDemos() {
+  import("./services/demo-workspaces.ts")
+    .then(({ deleteExpiredDemoWorkspaces }) => deleteExpiredDemoWorkspaces())
+    .then((count) => { if (count > 0) console.log(`Deleted ${count} expired demo workspace(s)`); })
+    .catch((error) => console.error("Demo clean-up failed:", (error as Error).message));
+}
+cleanUpDemos();
+const demoCleanUp = setInterval(cleanUpDemos, 60 * 60 * 1000);
+demoCleanUp.unref();
+
 // Graceful shutdown (Render/containers send SIGTERM on deploys): stop taking
 // requests, let the worker finish its current job, then close connections.
 let shuttingDown = false;
@@ -23,6 +35,7 @@ async function shutdown(signal: string) {
   shuttingDown = true;
   console.log(`${signal} received — shutting down…`);
   server.close();
+  clearInterval(demoCleanUp);
   if (workerPromise) {
     const worker = await workerPromise;
     await worker.close();
